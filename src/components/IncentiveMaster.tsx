@@ -283,14 +283,14 @@ export const IncentiveMaster: React.FC<IncentiveMasterProps> = ({
 
     rules.forEach(r => {
       if (!r || !r.count || (r.department && r.department !== 'Sider')) return;
+      const trimmed = r.count.trim();
+      const lower = trimmed.toLowerCase();
+      if (['all', 'ai linkconer', 'gaiter', 'fitter'].includes(lower)) return;
       const rShed = r.shed || 'Shed 1';
       if (targetShed !== 'All Sheds' && normalizeShed(rShed) !== normalizeShed(targetShed) && rShed !== 'All Sheds') {
         return;
       }
       if (!r.payouts || r.payouts.length === 0) return;
-
-      const trimmed = r.count.trim();
-      const lower = trimmed.toLowerCase();
       const key = `${lower}__${(rShed || 'all').toLowerCase()}`;
       if (seen.has(key)) return;
       seen.add(key);
@@ -1029,8 +1029,8 @@ export const IncentiveMaster: React.FC<IncentiveMasterProps> = ({
 
       </div>
 
-      {/* KTTM ONLY: AI LINKCONER SEPARATE INCENTIVE SECTION (LIKE COUNT SECTION) */}
-      {(selectedShedTab === 'KTTM' || selectedShedTab === 'All Sheds') && (
+      {/* KTTM ONLY: AI LINKCONER SEPARATE INCENTIVE SECTION (STRICTLY KTTM ONLY) */}
+      {selectedShedTab.trim().toUpperCase() === 'KTTM' && (
         <div className="space-y-6 pt-6 border-t-2 border-purple-200">
           {/* AI Linkconer Banner */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-purple-50 via-white to-purple-50/40 p-6 rounded-2xl border-2 border-purple-200 shadow-2xs">

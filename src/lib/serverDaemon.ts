@@ -1,5 +1,6 @@
 import { getLightweightMachineStatuses, fetchAndSyncAllShiftsFromRailway } from '@/lib/iot/iotEmService';
 import { fetchLiveRenderStream, syncShiftEndNonMachineIotData, cleanupInterimIotHistories } from '@/lib/iot/iotDb';
+import { ensureMonthlyIncentiveCountsRegistered } from '@/lib/incentiveMonthlySync';
 import { getIotDb } from '@/lib/mongodb';
 
 export interface ServerDaemonStatus {
@@ -174,6 +175,11 @@ export async function run5mSyncCycle(): Promise<{ success: boolean; message: str
     // 3. Periodic temporary history cleanup
     try {
       await cleanupInterimIotHistories();
+    } catch (_) {}
+
+    // 4. Once-monthly server check to register any missing Incentive Master counts per shed
+    try {
+      await ensureMonthlyIncentiveCountsRegistered();
     } catch (_) {}
 
     const elapsed = Date.now() - start;

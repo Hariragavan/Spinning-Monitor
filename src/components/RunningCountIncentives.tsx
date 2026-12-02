@@ -171,12 +171,12 @@ export const RunningCountIncentives: React.FC<RunningCountIncentivesProps> = ({
   }, [sortedStandardRules]);
 
   // AI Linkconer applies strictly to KTTM shed
-  const isKttmShed = activeShed === 'KTTM';
+  const isKttmShed = activeShed.trim().toUpperCase() === 'KTTM';
 
   const sortedAiRules = React.useMemo(() => {
     if (!isKttmShed) return [];
     return (rules || [])
-      .filter(r => r && r.department === 'AI Linkconer' && ((r.shed || '').toLowerCase() === 'kttm' || r.shed === 'All Sheds'))
+      .filter(r => r && r.department === 'AI Linkconer' && (r.shed || '').trim().toUpperCase() === 'KTTM')
       .sort((a, b) => getNumericValue(a?.count) - getNumericValue(b?.count));
   }, [rules, isKttmShed]);
 

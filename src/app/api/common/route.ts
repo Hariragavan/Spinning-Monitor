@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/mongodb';
+import { ensureMonthlyIncentiveCountsRegistered } from '@/lib/incentiveMonthlySync';
 import { DailyReport, Sider, CountConversion, IncentiveRule, MachineMasterItem, ProductionEntry } from '@/types';
 import { getTodayUniversalDate, createDefaultReportForShed } from '@/lib/parser';
 import { syncIotEmToSpinningMonitor, getMappedMachineEmFromIotEm } from '@/lib/iot/iotEmService';
@@ -56,6 +57,7 @@ export async function GET(req: Request) {
     // Attempt MongoDB connection
     try {
       const db = await getDb();
+      await ensureMonthlyIncentiveCountsRegistered(db).catch(() => {});
       // Clean up legacy non-registered / invalid machine records like "M"
       await db.collection('machines').deleteMany({
         $or: [

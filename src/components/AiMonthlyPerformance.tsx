@@ -518,7 +518,7 @@ export const AiMonthlyPerformance: React.FC<AiMonthlyPerformanceProps> = ({
               : 0;
 
             return (
-              <div key={`print-worker-${workerItem.worker.id}-${idx}`} className="print-page-break p-4 px-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between text-black bg-white mb-8">
+              <div key={`print-worker-${workerItem.worker.id}-${idx}`} className="print-page-break p-4 px-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between text-black bg-white mb-8 print:block print:min-h-0 print:mb-0">
                 <div>
                   <div className="text-center pb-1.5 border-b border-black mb-2">
                     <PrintBrandHeader compact />
@@ -568,7 +568,7 @@ export const AiMonthlyPerformance: React.FC<AiMonthlyPerformanceProps> = ({
                   </table>
                 </div>
 
-                <div>
+                <div className="mt-3 break-inside-avoid">
                   {/* Individual Summary block */}
                   <div className="p-2 px-3 border border-black bg-stone-50 rounded flex justify-between items-center mb-2">
                     <div className="text-left">

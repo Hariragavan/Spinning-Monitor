@@ -589,7 +589,7 @@ export const FitterMonthlyPerformance: React.FC<FitterMonthlyPerformanceProps> =
       {isPrintingAll && (
         <div className="print-all-container hidden print:block text-black bg-white font-sans w-full p-0">
           {/* PAGE 1: MILL-WIDE FITTER PERFORMANCE MONTHLY ABSTRACT */}
-          <div className="print-page-break p-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between mb-8 text-black bg-white">
+          <div className="print-page-break p-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between mb-8 text-black bg-white print:block print:min-h-0 print:mb-0">
             <div>
               <div className="text-center pb-2 border-b-2 border-black mb-3">
                 <PrintBrandHeader compact />
@@ -699,7 +699,7 @@ export const FitterMonthlyPerformance: React.FC<FitterMonthlyPerformanceProps> =
           {fitterWorkers.map((fitter, idx) => {
             const fData = getFitterMonthlyRows(fitter.id);
             return (
-              <div key={`print-fitter-${fitter.id}-${idx}`} className="print-page-break p-4 px-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between text-black bg-white mb-8">
+              <div key={`print-fitter-${fitter.id}-${idx}`} className="print-page-break p-4 px-5 border-2 border-black rounded-lg min-h-[250mm] flex flex-col justify-between text-black bg-white mb-8 print:block print:min-h-0 print:mb-0">
                 <div>
                   <div className="text-center pb-1.5 border-b border-black mb-2">
                     <PrintBrandHeader compact />
@@ -751,7 +751,7 @@ export const FitterMonthlyPerformance: React.FC<FitterMonthlyPerformanceProps> =
                   </table>
                 </div>
 
-                <div>
+                <div className="mt-3 break-inside-avoid">
                   {/* Summary block */}
                   <div className="p-2 px-3 border border-black bg-stone-50 rounded flex justify-between items-center mb-2">
                     <div className="text-left">

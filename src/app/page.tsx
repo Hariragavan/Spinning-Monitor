@@ -2700,7 +2700,7 @@ export default function Home() {
         return (
           <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="space-y-4">
             {/* Top Navigation Switcher for AI & Maintenance Sub-Pages */}
-            <div className="flex items-center justify-between bg-white px-5 py-3 rounded-2xl border border-stone-200/80 shadow-xs">
+            <div className="no-print flex items-center justify-between bg-white px-5 py-3 rounded-2xl border border-stone-200/80 shadow-xs">
               <div className="flex items-center gap-2 overflow-x-auto">
                 <button
                   type="button"
@@ -3987,7 +3987,7 @@ export default function Home() {
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen bg-stone-100 text-stone-900 flex flex-row h-screen overflow-hidden">
+      <div className="min-h-screen bg-stone-100 text-stone-900 flex flex-row h-screen overflow-hidden print:block print:h-auto print:min-h-0 print:overflow-visible print:bg-white">
         {/* Left Sidebar Navigation */}
         {!isSupervisorMode && (
           <Sidebar
@@ -4008,7 +4008,7 @@ export default function Home() {
         )}
 
         {/* Right Main Content Column */}
-        <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
+        <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden print:block print:h-auto print:overflow-visible">
           {/* Top Utility Header Bar */}
           {!isTvMode && !isSupervisorMode && (
             <header className="bg-white border-b border-stone-200/80 px-4 h-14 flex items-center justify-between no-print shadow-xs z-30 shrink-0 gap-3">
@@ -4204,7 +4204,7 @@ export default function Home() {
             )}
           </AnimatePresence>
 
-          <main className="flex-1 overflow-y-auto bg-stone-100">
+          <main className="flex-1 overflow-y-auto bg-stone-100 print:block print:overflow-visible print:bg-white">
             <div className="w-full max-w-full h-full relative p-2.5 md:p-3.5 lg:p-4.5">
               {!isSystemReady && (
                 <div className="absolute inset-0 z-[100] bg-white flex flex-col items-center justify-center text-center p-10">

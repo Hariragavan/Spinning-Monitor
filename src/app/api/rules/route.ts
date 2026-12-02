@@ -1,10 +1,14 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/mongodb';
+import { ensureMonthlyIncentiveCountsRegistered } from '@/lib/incentiveMonthlySync';
 import { IncentiveRule } from '@/types';
 
 export async function GET(req: Request) {
   try {
     const db = await getDb();
+    await ensureMonthlyIncentiveCountsRegistered(db).catch((err) => {
+      console.warn('[API Rules] Monthly incentive sync warning:', err);
+    });
     const { searchParams } = new URL(req.url);
     const shed = searchParams.get('shed');
 
