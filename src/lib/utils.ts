@@ -914,9 +914,9 @@ export function calculateSiderSlotIncentive(
     }
 
     if (sidesOnThisMachine === 1) {
-      return exactAmount(baseIncentive * 0.5);
+      return Math.floor(baseIncentive * 0.5);
     }
-    return exactAmount(baseIncentive / 2);
+    return Math.floor(baseIncentive / 2);
   }
 
   // SHED 1, 2, 3 RULE:
@@ -974,11 +974,11 @@ export function calculateSiderSlotIncentive(
   if (sidesOnThisMachine === 2) {
     const isFirstTwoSide = twoSideMachines.length > 0 && twoSideMachines[0].frameNo === entry.frameNo;
     if (isFirstTwoSide) {
-      // (3) or (4) sides: 75% from 1st 2-side machine (split evenly across 2 slots without integer rounding)
-      return exactAmount((baseIncentive * 0.75) / 2);
+      // (3) or (4) sides: 75% from 1st 2-side machine (floor half-side split across 2 slots)
+      return Math.floor((baseIncentive * 0.75) / 2);
     } else {
-      // (4) sides: 2nd 2-side machine (3rd and 4th sides): 50% from 2nd machine (split evenly across 2 slots)
-      return exactAmount((baseIncentive * 0.5) / 2);
+      // (4) sides: 2nd 2-side machine (3rd and 4th sides): 50% from 2nd machine (floor half-side split)
+      return Math.floor((baseIncentive * 0.5) / 2);
     }
   }
 
@@ -986,11 +986,11 @@ export function calculateSiderSlotIncentive(
   // (3) sides: 25% from 3rd side machine
   // (4) sides: 25% each from 3rd and 4th side machines (total 50%)
   if (totalSidesInShift === 3) {
-    return exactAmount(baseIncentive * 0.25);
+    return Math.floor(baseIncentive * 0.25);
   }
 
   if (totalSidesInShift >= 4) {
-    return exactAmount(baseIncentive * 0.25);
+    return Math.floor(baseIncentive * 0.25);
   }
 
   return 0;

@@ -234,7 +234,7 @@ export const FitterMonthlyPerformance: React.FC<FitterMonthlyPerformanceProps> =
   }, [selectedMonth, selectedYear]);
 
   // Handle saving edited metrics
-  const handleSaveMetrics = () => {
+  const handleSaveMetrics = async () => {
     if (!editingDate) return;
     const existingReport = history.find(r => r.date === editingDate);
     if (!existingReport) return;
@@ -249,10 +249,11 @@ export const FitterMonthlyPerformance: React.FC<FitterMonthlyPerformanceProps> =
 
     const updatedReport: DailyReport = {
       ...existingReport,
+      shed: existingReport.shed || shed || 'Shed 1',
       entries: updatedEntries
     };
 
-    onUpdateReport?.(updatedReport);
+    await onUpdateReport?.(updatedReport);
     setEditingDate(null);
   };
 

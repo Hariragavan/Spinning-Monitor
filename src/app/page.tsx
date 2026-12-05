@@ -2811,10 +2811,18 @@ export default function Home() {
                 month={tvActiveMonth}
                 year={tvActiveYear}
                 shed={selectedShed}
-                onUpdateReport={(updatedReport) => {
-                  setReportHistory(prev => prev.map(r => r.date === updatedReport.date && normalizeShed(r.shed) === normalizeShed(selectedShed) ? updatedReport : r));
-                  if (dailyReport.date === updatedReport.date) setDailyReport(updatedReport);
-                  apiClient.saveDailyReport(updatedReport).catch(() => {});
+                onUpdateReport={async (updatedReport) => {
+                  const targetShed = updatedReport.shed || selectedShed || 'Shed 1';
+                  const normalizedReport = { ...updatedReport, shed: targetShed };
+                  setReportHistory(prev => {
+                    const idx = prev.findIndex(r => r.date === normalizedReport.date && normalizeShed(r.shed) === normalizeShed(targetShed));
+                    if (idx >= 0) {
+                      return prev.map((r, i) => (i === idx ? normalizedReport : r));
+                    }
+                    return [...prev, normalizedReport];
+                  });
+                  if (dailyReport.date === normalizedReport.date) setDailyReport(normalizedReport);
+                  await apiClient.saveDailyReport(normalizedReport);
                 }}
               />
             )}

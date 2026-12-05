@@ -622,6 +622,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
   const uploadCategories = [
     { id: 'daily_report', title: 'Production Statement', icon: FileUp, color: 'text-emerald-500' },
+    { id: 'em_data', title: 'Machine EM Data', icon: FileCheck, color: 'text-blue-500' },
     { id: 'worker_master', title: 'Worker Master Update', icon: Contact, color: 'text-rose-500' },
   ];
 
@@ -1280,7 +1281,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       </div>
 
       {/* Upload Cards Grid with properly aligned buttons - Fills container */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 sm:gap-8 w-full">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 sm:gap-8 w-full">
         {uploadCategories.map((cat) => (
           <div
             key={cat.id}
@@ -1300,7 +1301,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
                 <button 
                   onClick={() => downloadTemplate(
-                    cat.id === 'daily_report' ? 'daily_report' : 'worker'
+                    cat.id === 'daily_report' ? 'daily_report' : cat.id === 'em_data' ? 'em' : 'worker'
                   )}
                   className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-3.5 py-2 rounded-xl border border-emerald-200/80 transition-colors cursor-pointer shadow-2xs"
                   title={`Download sample template for ${cat.title}`}
@@ -1320,6 +1321,8 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
               <p className="text-sm text-stone-500 font-medium leading-relaxed flex-1 mb-6">
                 {cat.id === 'daily_report' 
                   ? 'Upload all sheds Daily Production Statement (Shed 1, Shed 2, Shed 3, KTTM) for telemetry, GPS, and production totals.' 
+                  : cat.id === 'em_data'
+                  ? 'Upload Machine EM (End Mending) Excel sheet to sync shift-wise EM values across frames.'
                   : 'Upload employee registry to sync names and ticket numbers.'}
               </p>
             </div>

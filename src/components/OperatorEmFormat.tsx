@@ -1124,7 +1124,7 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
           const rec = siderData[worker.id];
           rec.shifts += 1;
           rec.totalGps += shiftRes.totalGps;
-          if (shiftRes.totalEm > 0) {
+          if (shiftRes.totalEm >= 0) {
             rec.totalEm += shiftRes.totalEm;
             rec.emCount += 1;
           }
@@ -1171,7 +1171,7 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
       (effectiveWorkers || []).forEach(worker => {
         if (!worker || !worker.id) return;
         const shiftRes = computeOperatorShiftEm(worker, report, effectiveMachineEm, effectiveWorkers, dateMapping, liveMachineEmDetails);
-        if (shiftRes && shiftRes.totalSides > 0 && shiftRes.totalEm > 0) {
+        if (shiftRes && shiftRes.totalSides > 0 && shiftRes.totalEm >= 0) {
           lookupSum[dateStr][worker.id] = (lookupSum[dateStr][worker.id] || 0) + shiftRes.totalEm;
           shiftCount[dateStr][worker.id] = (shiftCount[dateStr][worker.id] || 0) + 1;
           lookup[dateStr][worker.id] = Number((lookupSum[dateStr][worker.id] / shiftCount[dateStr][worker.id]).toFixed(2));
@@ -2054,9 +2054,10 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                                         ? getMachineEmValue(effectiveMachineEm, date, machine, shift, dateMapping)
                                         : undefined;
                                       const ran = isMachineRunOnShift(date, shift, machine);
-                                      // Only read EM value if machine actually ran / was uploaded on this date & shift
-                                      const val = ran ? (emFromData !== undefined && emFromData !== null ? emFromData : undefined) : undefined;
+                                      // Show EM value whenever EM data exists for this date & shift (even if 0 or report entry is absent)
+                                      const val = emFromData !== undefined && emFromData !== null ? emFromData : undefined;
                                       const hasVal = val !== undefined && val !== null;
+                                      const isZeroEm = hasVal && Number(val) === 0;
 
                                       const now = new Date();
                                       const pad = (n: number) => n.toString().padStart(2, '0');
@@ -2078,7 +2079,9 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                                             handleOpenEmDetail(date, machine, shift, val, mappedDev);
                                           }}
                                           className={`p-2.5 text-center font-mono border-r border-stone-100 transition-all hover:bg-emerald-50 hover:text-emerald-800 cursor-pointer relative group ${
-                                            hasVal
+                                            isZeroEm
+                                              ? 'text-stone-400 bg-stone-50/50 font-medium'
+                                              : hasVal
                                               ? isLive
                                                 ? 'text-green-600 font-extrabold bg-green-50/40'
                                                 : 'text-stone-900 font-bold'
