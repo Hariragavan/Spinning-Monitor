@@ -409,10 +409,21 @@ export function mergeDuplicateWorkers(rawWorkers: Sider[]): Sider[] {
   rawWorkers.forEach(w => {
     if (!w || !w.name) return;
     const nameKey = w.name.trim().toLowerCase();
-    if (!groups.has(nameKey)) {
-      groups.set(nameKey, []);
+    const cleanTNo = (w.tNo || '').trim().toUpperCase();
+    const hasRealTNo =
+      cleanTNo !== '' &&
+      cleanTNo !== '-' &&
+      cleanTNo !== 'N/A' &&
+      cleanTNo !== 'NA' &&
+      cleanTNo !== 'NONE' &&
+      !cleanTNo.startsWith('T-') &&
+      !cleanTNo.startsWith('W-');
+    // Keep operators with the same name but different real token numbers strictly separate
+    const groupKey = hasRealTNo ? `${nameKey}__${cleanTNo}` : nameKey;
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, []);
     }
-    groups.get(nameKey)!.push(w);
+    groups.get(groupKey)!.push(w);
   });
 
   const mergedList: Sider[] = [];

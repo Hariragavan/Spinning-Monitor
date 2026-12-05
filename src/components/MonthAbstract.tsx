@@ -123,7 +123,7 @@ export const MonthAbstract: React.FC<MonthAbstractProps> = ({
           );
           if (!isBelongingToCurrentShed) continue;
 
-          const amount = calculateSiderSlotIncentive(entry, sIdx, report, rules, workers);
+          const amount = calculateSiderSlotIncentive(entry, sIdx, report, rules, workers, entry.shed || report.shed);
           const worker = resolveWorker(id, entry.siderName, workers);
           const tNo = worker.tNo || worker.id;
           if (!tNo) continue;
@@ -806,13 +806,13 @@ export const MonthAbstract: React.FC<MonthAbstractProps> = ({
       {/* Print Signature Footer Block */}
       <div className="hidden print-signatures">
         <div className="print-signature-box">
-          Shift Supervisor
+          AM/GM
         </div>
         <div className="print-signature-box">
-          Accounts Head
+          GM
         </div>
         <div className="print-signature-box">
-          Mill General Manager
+          DIRECTOR
         </div>
       </div>
     </div>

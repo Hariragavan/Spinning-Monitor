@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import * as XLSX from 'xlsx';
 import {
   Employee,
   Machine,
@@ -23,9 +24,38 @@ import {
 import { getTodayDateString, parseUniversalDateParts, resolveEffectiveMappingForDate } from '@/lib/utils';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const TARGETS_STORAGE_KEY = 'scm_iot_employee_shift_targets_v1';
+
+interface ShiftTargetsConfig {
+  roundsPerHr: number;
+  targetGapMin: number;
+  targetEmMin: number;
+  idleLimitMin: number;
+  goalScore: number;
+}
+
+const DEFAULT_SHIFT_TARGETS: ShiftTargetsConfig = {
+  roundsPerHr: 4,
+  targetGapMin: 10,
+  targetEmMin: 3.0,
+  idleLimitMin: 15,
+  goalScore: 75
+};
+
+function getIstNowComponents(nowMs: number = Date.now()) {
+  const istDate = new Date(nowMs + IST_OFFSET_MS);
+  const hour = istDate.getUTCHours();
+  const minute = istDate.getUTCMinutes();
+  const shiftNum: 1 | 2 | 3 = hour >= 6 && hour < 14 ? 1 : hour >= 14 && hour < 22 ? 2 : 3;
+  return { hour, minute, shiftNum };
+}
 
 function getIstHourStartMs(epochMs: number): number {
   return Math.floor((epochMs + IST_OFFSET_MS) / 3600000) * 3600000 - IST_OFFSET_MS;
+}
+
+function getIstClockHour(hourStartMs: number): number {
+  return new Date(hourStartMs + IST_OFFSET_MS).getUTCHours();
 }
 
 function formatIstTime(raw: string | Date | null | undefined, withSeconds = false): string {
@@ -37,7 +67,7 @@ function formatIstTime(raw: string | Date | null | undefined, withSeconds = fals
     hour: '2-digit',
     minute: '2-digit',
     ...(withSeconds ? { second: '2-digit' } : {}),
-    hour12: true
+    hour12: false
   });
 }
 
@@ -53,7 +83,7 @@ function getShiftOrdinalFromHourStart(
   fallbackIndex?: number
 ): { index: number; label: string; timeRange: string; shortTime: string } {
   const istDate = new Date(hourStartMs + IST_OFFSET_MS);
-  const istHour = istDate.getUTCHours(); // 0..23
+  const istHour = istDate.getUTCHours();
   const endHour = (istHour + 1) % 24;
   const fmtHr = (h: number) => {
     const suffix = h >= 12 ? 'pm' : 'am';
@@ -84,10 +114,6 @@ function getShiftOrdinalFromHourStart(
   };
 }
 
-function getIstClockHour(hourStartMs: number): number {
-  return new Date(hourStartMs + IST_OFFSET_MS).getUTCHours();
-}
-
 function resolveHourOrdinals(
   sortedHourStartMs: number[],
   shiftFilter?: string,
@@ -100,7 +126,6 @@ function resolveHourOrdinals(
   const sEmpMatch = empShift ? String(empShift).match(/\d+/) : null;
   const explicitShift = sFilterMatch ? Number(sFilterMatch[0]) : sEmpMatch ? Number(sEmpMatch[0]) : 0;
 
-  // Detect whether hours fit within a single shift window
   const detectedShifts = new Set<1 | 2 | 3>(
     sortedHourStartMs.map(ms => {
       const h = getIstClockHour(ms);
@@ -120,13 +145,8 @@ function resolveHourOrdinals(
       : 0;
 
   sortedHourStartMs.forEach((hMs, idx) => {
-    const info = getShiftOrdinalFromHourStart(
-      hMs,
-      singleShift ? `Shift ${singleShift}` : undefined,
-      idx + 1
-    );
+    const info = getShiftOrdinalFromHourStart(hMs, singleShift ? `Shift ${singleShift}` : undefined, idx + 1);
     if (!singleShift) {
-      // Multi-shift / all-shift duty: keep strict sequential 1st, 2nd, 3rd... across active hours
       const seqIdx = idx + 1;
       result.set(hMs, {
         ...info,
@@ -152,9 +172,57 @@ function countSortedInWindow(sortedMs: number[], startMs: number, endMs: number)
   return count;
 }
 
+function computeComponentScores(
+  roundsDone: number,
+  expectedPerOp: number,
+  avgGap: number,
+  avgEm: number,
+  cfg: ShiftTargetsConfig
+) {
+  const roundsPart = expectedPerOp > 0 ? Math.min(100, (roundsDone / expectedPerOp) * 100) : 100;
+  const gapPart = avgGap > 0 ? Math.min(100, (cfg.targetGapMin / avgGap) * 100) : 100;
+  const emPart = avgEm > 0 ? Math.min(100, (cfg.targetEmMin / avgEm) * 100) : 100;
+  const total = Math.round(0.4 * roundsPart + 0.3 * gapPart + 0.3 * emPart);
+  return {
+    roundsPart: Math.round(roundsPart),
+    gapPart: Math.round(gapPart),
+    emPart: Math.round(emPart),
+    total
+  };
+}
+
+function detectSideFromRaw(raw?: string | null): 'LH' | 'RH' | '' {
+  const clean = String(raw || '').trim().toUpperCase();
+  if (!clean) return '';
+  if (
+    clean.includes('D1') ||
+    clean.includes('01') ||
+    clean.endsWith('_1') ||
+    clean.endsWith('-1') ||
+    clean.includes('M1') ||
+    clean.includes('LH') ||
+    clean.includes('LEFT')
+  ) {
+    return 'LH';
+  }
+  if (
+    clean.includes('D2') ||
+    clean.includes('02') ||
+    clean.endsWith('_2') ||
+    clean.endsWith('-2') ||
+    clean.includes('M2') ||
+    clean.includes('RH') ||
+    clean.includes('RIGHT')
+  ) {
+    return 'RH';
+  }
+  return '';
+}
+
 export interface EnrichedTapRow extends EmployeeTapDetail {
   spindleBreaks: number;
   resolvedDeviceId: string;
+  side: 'LH' | 'RH' | '';
   nextTapTime?: string | null;
 }
 
@@ -185,6 +253,32 @@ export interface TapModalState {
   endTime?: string | Date | null;
 }
 
+interface ConsolidatedOperatorRow {
+  employeeId: string;
+  displayName: string;
+  initials: string;
+  frames: string[];
+  rawMachineIds: string[];
+  deviceBadges: string[];
+  lhRounds: number;
+  rhRounds: number;
+  otherRounds: number;
+  totalRounds: number;
+  avgGap: number;
+  emL: number;
+  emR: number;
+  brkL: number;
+  brkR: number;
+  productionKg: number;
+  targetKg: number;
+  lastTapMs: number;
+  lastTapStr: string;
+  idleMins: number;
+  isIdleWarning: boolean;
+  score: number;
+  subMetrics: EmployeeMetric[];
+}
+
 export interface IotEmployeeDashboardProps {
   selectedDate?: string;
 }
@@ -205,8 +299,23 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
   const [machineId, setMachineId] = useState('');
   const [shiftName, setShiftName] = useState('');
   const [shiftId, setShiftId] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date>(() => new Date());
+  const [isTvMode, setIsTvMode] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
 
-  // Default to today's local date (YYYY-MM-DD)
+  const [targets, setTargets] = useState<ShiftTargetsConfig>(() => {
+    if (typeof window === 'undefined') return DEFAULT_SHIFT_TARGETS;
+    try {
+      const saved = localStorage.getItem(TARGETS_STORAGE_KEY);
+      if (saved) return { ...DEFAULT_SHIFT_TARGETS, ...JSON.parse(saved) };
+    } catch {}
+    return DEFAULT_SHIFT_TARGETS;
+  });
+  const [draftTargets, setDraftTargets] = useState<ShiftTargetsConfig>(targets);
+
   const todayStr = useMemo(() => getTodayDateString(), []);
 
   const [selectedDate, setSelectedDate] = useState(() => {
@@ -217,8 +326,6 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     }
     return todayStr;
   });
-  const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (propDate) {
@@ -240,7 +347,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
   const fetchSettingsAndOverview = useCallback(async (targetDate: string, targetShift?: string) => {
     try {
       const [stRes, ovRes] = await Promise.all([
-        fetch('/api/settings').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/settings').then(r => (r.ok ? r.json() : null)).catch(() => null),
         iotApi.getSpinfoOverview({ fromDate: targetDate, toDate: targetDate, shift: targetShift }).catch(() => null)
       ]);
       const safeSettings = stRes?.data || stRes;
@@ -248,17 +355,21 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       if (ovRes?.machines?.length) {
         setOverview(ovRes);
       } else if (targetDate === todayStr) {
-        // Fallback via same-origin server common proxy only for Today live view
         try {
           const cRes = await fetch(`/api/iot/common?limit=10&_t=${Date.now()}`);
           if (cRes.ok) {
             const cJson = await cRes.json();
-            const rec = Array.isArray(cJson) ? cJson[0] : (cJson.data?.[0] || cJson.data);
+            const rec = Array.isArray(cJson) ? cJson[0] : cJson.data?.[0] || cJson.data;
             if (rec?.machines) {
               setOverview({
                 shiftDate: rec.shiftDate,
+                shift: rec.shift,
+                dataTime: rec.dataTime,
+                totalShiftHours: rec.totalShiftHours || 8,
+                stdEndMendingTime: rec.stdEndMendingTime,
                 machines: rec.machines.map((m: any) => ({
                   machineId: m.machine || m.machineId,
+                  machine: m.machine || m.machineId,
                   runStatus: m.runStatus || 'STOP',
                   count: m.count || '',
                   spindleSpeedCurrent: m.spindleSpeedCurrent || 0,
@@ -267,6 +378,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   shiftTargetProduction: m.shiftTargetProduction || m.shiftProduction || 0,
                   productionUnit: m.productionUnit || 'kg',
                   totalEndBreakCount: m.totalEndBreakCount || 0,
+                  hourWiseProduction: Array.isArray(m.hourWiseProduction) ? m.hourWiseProduction : [],
                   sides: m.sides || []
                 })),
                 keyFigures: {
@@ -282,7 +394,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         setOverview(null);
       }
     } catch (_) {}
-  }, []);
+  }, [todayStr]);
 
   const loadMasters = async () => {
     try {
@@ -324,36 +436,30 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       const isBackendDeviceId = machines.some(m => m.machineId === machineId);
       const backendMachineFilter = isBackendDeviceId ? machineId : undefined;
 
-      // Kick off break + EM telemetry aggregation in parallel cleanly (discarding stale requests on date/shift switch)
       iotApi
         .getEmployeeBreakTelemetry({ date: selectedDate, shift: shiftName || undefined })
         .then(telMap => {
           if (seq !== refreshSeqRef.current) return;
-          if (telMap && Object.keys(telMap).length > 0) {
-            setBreakTelemetry(telMap);
-          } else {
-            setBreakTelemetry({});
-          }
+          setBreakTelemetry(telMap && Object.keys(telMap).length > 0 ? telMap : {});
         })
         .catch(() => {});
 
       const [metrics, prod] = await Promise.all([
         iotApi.getEmployeePerformance({
-          employeeId: employeeId || undefined,
-          machineId: backendMachineFilter,
           date: selectedDate,
           shiftName: shiftName || undefined,
           shiftId: resolvedShiftId || undefined
         }),
-        iotApi.getProductionReport({
-          date: selectedDate,
-          shiftId: resolvedShiftId || undefined,
-          machineId: backendMachineFilter,
-          employeeId: employeeId || undefined
-        }).catch(() => []),
+        iotApi
+          .getProductionReport({
+            date: selectedDate,
+            shiftId: resolvedShiftId || undefined,
+            machineId: backendMachineFilter
+          })
+          .catch(() => []),
         fetchSettingsAndOverview(selectedDate, shiftName)
       ]);
-      // Enrich with latest mapped operator names from employees state / /api/iot/employees
+
       let latestEmps = employees;
       try {
         const freshEmps = await iotApi.getEmployees();
@@ -362,11 +468,13 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
           setEmployees(freshEmps);
         }
       } catch (_) {}
+
       const empNameMap = new Map(
         (latestEmps || [])
           .filter(e => e.employeeId && e.employeeName && e.employeeName !== e.employeeId)
           .map(e => [String(e.employeeId).trim(), e.employeeName])
       );
+
       const enrichedMetrics = (metrics || []).map(m => {
         const mapped = m.employeeId ? empNameMap.get(String(m.employeeId).trim()) : undefined;
         return mapped ? { ...m, employeeName: mapped } : m;
@@ -375,8 +483,10 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         const mapped = r.employeeId ? empNameMap.get(String(r.employeeId).trim()) : undefined;
         return mapped ? { ...r, employeeName: mapped } : r;
       });
+
       setEmployeeMetrics(enrichedMetrics);
       setProductionRows(enrichedProd);
+      setLastSyncedAt(new Date());
     } catch (err) {
       console.error('Failed to refresh employee performance:', err);
     } finally {
@@ -393,9 +503,8 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
 
   useEffect(() => {
     refresh(true);
-  }, [employeeId, machineId, shiftName, selectedDate]);
+  }, [shiftName, selectedDate]);
 
-  // Live auto-refresh: every 45s when viewing today for live EM & spindle breaks, every 5m on historical dates
   useEffect(() => {
     const isTodayView = selectedDate === todayStr;
     const AUTO_REFRESH_INTERVAL_MS = isTodayView ? 45 * 1000 : 5 * 60 * 1000;
@@ -403,342 +512,183 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       refreshRef.current(false);
     }, AUTO_REFRESH_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [employeeId, machineId, shiftName, selectedDate, todayStr]);
+  }, [shiftName, selectedDate, todayStr]);
 
-  // Calculations for KPIs
-  const totalRounds = useMemo(() => {
-    return employeeMetrics.reduce((sum, x) => sum + (x.roundsCompleted ?? x.rounds ?? 0), 0);
-  }, [employeeMetrics]);
-
-  const avgGap = useMemo(() => {
-    if (!employeeMetrics.length) return 0;
-    const sum = employeeMetrics.reduce((s, x) => s + (x.avgGapMinutes || 0), 0);
-    return Math.round((sum / employeeMetrics.length) * 10) / 10;
-  }, [employeeMetrics]);
-
-  const avgPerformance = useMemo(() => {
-    if (!employeeMetrics.length) return 0;
-    const sum = employeeMetrics.reduce((s, x) => s + (x.performancePercent || 0), 0);
-    return Math.round(sum / employeeMetrics.length);
-  }, [employeeMetrics]);
-
-  const totalProductionOutput = useMemo(() => {
-    return productionRows.reduce((sum, x) => sum + (Number(x.productionOutput) || 0), 0);
-  }, [productionRows]);
-
-  const optimalGapsCount = useMemo(() => {
-    return employeeMetrics.filter(m => (m.avgGapMinutes || 0) <= 5).length;
-  }, [employeeMetrics]);
-
-  // Machine resolution: maps raw device/station (IOT_D1, IOT_D2, IOT_01, IOT_02, etc.)
-  // -> Physical Spinning Frame (SP044) -> Telemetry Hardware Machine (RF44 / RF044)
-  // -> Live Telemetry (shiftProduction, speed, runStatus, count)
-  const resolveMachineInfo = useCallback((rawId: string) => {
-    if (!rawId) return {
-      rawId: '',
-      frameNo: '',
-      rfNo: '',
-      profileName: '',
-      side: '',
-      liveProduction: 0,
-      targetProduction: 0,
-      yieldPercent: 100,
-      runStatus: 'OFFLINE' as const,
-      speed: 0,
-      count: '',
-      waste: 0,
-      breaks: 0
-    };
-
-    const clean = String(rawId).trim().toUpperCase();
-    const cleanNorm = clean.replace(/[\s\-_]/g, '');
-
-    // Side detection: D1/01/M1 -> LH (Left), D2/02/M2 -> RH (Right)
-    let side = '';
-    if (clean.includes('D1') || clean.includes('01') || clean.endsWith('_1') || clean.endsWith('-1') || clean.includes('M1') || clean.includes('LH') || clean.includes('LEFT')) {
-      side = 'LH';
-    } else if (clean.includes('D2') || clean.includes('02') || clean.endsWith('_2') || clean.endsWith('-2') || clean.includes('M2') || clean.includes('RH') || clean.includes('RIGHT')) {
-      side = 'RH';
+  // Resolve standard EM from overview if configured and user kept default
+  const effectiveTargets = useMemo<ShiftTargetsConfig>(() => {
+    if (
+      targets.targetEmMin === DEFAULT_SHIFT_TARGETS.targetEmMin &&
+      overview?.stdEndMendingTime &&
+      overview.stdEndMendingTime > 0
+    ) {
+      return { ...targets, targetEmMin: Number(overview.stdEndMendingTime.toFixed(1)) };
     }
+    return targets;
+  }, [targets, overview?.stdEndMendingTime]);
 
-    let frameNo = '';
-    let rfNo = '';
-    let profileName = '';
-
-    // Direct frame or RF
-    if (clean.startsWith('SP') || clean.startsWith('K')) {
-      frameNo = clean;
-    } else if (clean.startsWith('RF')) {
-      rfNo = clean;
-    } else {
-      // Find matching profile from machine mappings / stationIds
-      for (const m of mappings) {
-        const stations = (m.stationIds || []).map(s => s.toUpperCase());
-        const stationNorms = stations.map(s => s.replace(/[\s\-_]/g, ''));
-        const mNorm = String(m.name || '').replace(/[\s\-_]/g, '').toUpperCase();
-        const idNorm = String(m.mappingId || '').replace(/[\s\-_]/g, '').toUpperCase();
-
-        if (
-          stations.includes(clean) ||
-          stationNorms.includes(cleanNorm) ||
-          stations.some(s => s.replace('_D', '_').replace('_0', '_') === clean.replace('_D', '_').replace('_0', '_')) ||
-          cleanNorm === mNorm ||
-          cleanNorm === idNorm
-        ) {
-          profileName = m.name;
-          break;
-        }
+  // Machine resolution
+  const resolveMachineInfo = useCallback(
+    (rawId: string) => {
+      if (!rawId) {
+        return {
+          rawId: '',
+          frameNo: '',
+          rfNo: '',
+          profileName: '',
+          side: '' as 'LH' | 'RH' | '',
+          telemetry: null as any,
+          liveProduction: 0,
+          targetProduction: 0,
+          yieldPercent: 100,
+          runStatus: 'OFFLINE' as 'RUN' | 'DOFF' | 'STOP' | 'OFFLINE',
+          speed: 0,
+          count: '',
+          waste: 0,
+          breaks: 0
+        };
       }
 
-      // Check settings profile mappings with normalized case & whitespace
-      const normProf = profileName ? profileName.replace(/[\s\-_]/g, '').toUpperCase() : cleanNorm;
+      const clean = String(rawId).trim().toUpperCase();
+      const cleanNorm = clean.replace(/[\s\-_]/g, '');
+      const side = detectSideFromRaw(clean);
 
-      if (settings?.iotProfileToFrameMapping) {
-        for (const [p, f] of Object.entries(settings.iotProfileToFrameMapping)) {
-          const pNorm = String(p).replace(/[\s\-_]/g, '').toUpperCase();
-          if (pNorm === normProf || (profileName && pNorm === profileName.replace(/[\s\-_]/g, '').toUpperCase())) {
-            frameNo = String(f).trim().toUpperCase();
-            if (!profileName) profileName = p;
-            break;
-          }
-        }
-      }
+      let frameNo = '';
+      let rfNo = '';
+      let profileName = '';
 
-      if (!frameNo && settings?.frameToIotProfileMapping) {
-        for (const [f, p] of Object.entries(settings.frameToIotProfileMapping)) {
-          const pNorm = String(p).replace(/[\s\-_]/g, '').toUpperCase();
-          if (pNorm === normProf || (profileName && pNorm === profileName.replace(/[\s\-_]/g, '').toUpperCase())) {
-            frameNo = String(f).trim().toUpperCase();
-            if (!profileName) profileName = String(p);
-            break;
-          }
-        }
-      }
-
-      // Fallback: If single frame is mapped in settings
-      if (!frameNo && settings?.iotProfileToFrameMapping) {
-        const entries = Object.entries(settings.iotProfileToFrameMapping);
-        if (entries.length === 1) {
-          profileName = profileName || entries[0][0];
-          frameNo = String(entries[0][1]).trim().toUpperCase();
-        }
-      }
-      if (!frameNo && settings?.frameToIotProfileMapping) {
-        const entries = Object.entries(settings.frameToIotProfileMapping);
-        if (entries.length === 1) {
-          frameNo = String(entries[0][0]).trim().toUpperCase();
-          profileName = profileName || String(entries[0][1]);
-        }
-      }
-    }
-
-    // Resolve RF from frameNo using effective date mapping, allocationPeriods or settings
-    if (frameNo && !rfNo) {
-      const eff = resolveEffectiveMappingForDate(
-        selectedDate,
-        settings?.iotMachineAllocationPeriods || [],
-        settings?.iotMachineMappingByDate || {},
-        settings?.iotMachineMapping || {}
-      );
-      if (eff[frameNo]) {
-        rfNo = eff[frameNo];
-      } else if (settings?.iotMachineMapping?.[frameNo]) {
-        rfNo = settings.iotMachineMapping[frameNo];
-      } else if (settings?.machineToMachineMapping?.[frameNo]) {
-        rfNo = settings.machineToMachineMapping[frameNo];
+      if (clean.startsWith('SP') || clean.startsWith('K')) {
+        frameNo = clean;
+      } else if (clean.startsWith('RF')) {
+        rfNo = clean;
       } else {
-        // Natural numeric match: SP044 -> RF44
-        const num = parseInt(frameNo.replace(/\D/g, ''), 10);
-        if (!isNaN(num)) {
-          rfNo = `RF${num}`;
-        }
-      }
-    }
+        for (const m of mappings) {
+          const stations = (m.stationIds || []).map(s => s.toUpperCase());
+          const stationNorms = stations.map(s => s.replace(/[\s\-_]/g, ''));
+          const mNorm = String(m.name || '').replace(/[\s\-_]/g, '').toUpperCase();
+          const idNorm = String(m.mappingId || '').replace(/[\s\-_]/g, '').toUpperCase();
 
-    // Reverse resolve frameNo from rfNo if needed
-    if (rfNo && !frameNo) {
-      for (const [f, r] of Object.entries(settings?.iotMachineMapping || {})) {
-        if (r === rfNo || r === `RF${parseInt(rfNo.replace(/\D/g, ''), 10)}`) {
-          frameNo = f;
-          break;
-        }
-      }
-      if (!frameNo) {
-        const num = parseInt(rfNo.replace(/\D/g, ''), 10);
-        if (!isNaN(num)) frameNo = `SP${String(num).padStart(3, '0')}`;
-      }
-    }
-
-    // Live telemetry lookup from overview.machines
-    const liveMachines = overview?.machines || [];
-    let telemetry: any = null;
-    if (rfNo) {
-      const pInt = parseInt(rfNo.replace(/\D/g, ''), 10);
-      telemetry = liveMachines.find((m: any) => {
-        const mId = String(m.machine || m.machineId || '').trim().toUpperCase();
-        const mInt = parseInt(mId.replace(/\D/g, ''), 10);
-        return mId === rfNo || (!isNaN(mInt) && !isNaN(pInt) && mInt === pInt);
-      });
-    }
-
-    const liveProd = telemetry ? Number((telemetry.shiftProduction || 0).toFixed(2)) : 0;
-    const targetProd = telemetry ? Number((telemetry.shiftTargetProduction || telemetry.shiftProduction || 0).toFixed(2)) : 0;
-    const yieldPct = telemetry ? Number((telemetry.yieldPercent || (targetProd > 0 ? (liveProd / targetProd) * 100 : 100)).toFixed(1)) : 100;
-    const waste = telemetry ? Number((telemetry.shiftWaste || 0).toFixed(2)) : 0;
-    const breaks = telemetry ? Number(telemetry.totalEndBreakCount || 0) : 0;
-
-    return {
-      rawId,
-      frameNo: frameNo || clean,
-      rfNo: rfNo || (telemetry?.machineId || telemetry?.machine || clean),
-      profileName: profileName || '',
-      side,
-      telemetry,
-      liveProduction: liveProd,
-      targetProduction: targetProd,
-      yieldPercent: yieldPct,
-      runStatus: (telemetry?.runStatus || 'STOP') as 'RUN' | 'DOFF' | 'STOP' | 'OFFLINE',
-      speed: telemetry?.spindleSpeedCurrent || telemetry?.speed || 0,
-      count: telemetry?.count || '',
-      waste,
-      breaks
-    };
-  }, [mappings, settings, overview, selectedDate]);
-
-  // Unique live machines assigned across displayed / filtered employee metrics or floor machine mappings
-  const assignedMachineMetrics = useMemo(() => {
-    const rfMap = new Map<string, any>();
-
-    // 1. From employeeMetrics (the machines assigned to operators on duty)
-    employeeMetrics.forEach(m => {
-      const info = resolveMachineInfo(m.machineId);
-      if (info.rfNo && !rfMap.has(info.rfNo)) {
-        rfMap.set(info.rfNo, {
-          ...info,
-          operatorId: m.employeeId,
-          operatorName: m.employeeName
-        });
-      }
-    });
-
-    // 2. If employeeMetrics has no assigned machines, fallback to all mapped profiles in settings/mappings
-    if (rfMap.size === 0) {
-      mappings.forEach(m => {
-        const info = resolveMachineInfo(m.name || m.mappingId);
-        if (info.rfNo && !rfMap.has(info.rfNo)) {
-          rfMap.set(info.rfNo, {
-            ...info,
-            profileName: m.name,
-            operatorId: '',
-            operatorName: 'Floor Operator'
-          });
-        }
-      });
-
-      if (settings?.iotProfileToFrameMapping) {
-        Object.entries(settings.iotProfileToFrameMapping).forEach(([prof, frame]) => {
-          const info = resolveMachineInfo(String(frame));
-          if (info.rfNo && !rfMap.has(info.rfNo)) {
-            rfMap.set(info.rfNo, {
-              ...info,
-              profileName: prof,
-              operatorId: '',
-              operatorName: 'Floor Operator'
-            });
+          if (
+            stations.includes(clean) ||
+            stationNorms.includes(cleanNorm) ||
+            stations.some(s => s.replace('_D', '_').replace('_0', '_') === clean.replace('_D', '_').replace('_0', '_')) ||
+            cleanNorm === mNorm ||
+            cleanNorm === idNorm
+          ) {
+            profileName = m.name;
+            break;
           }
+        }
+
+        const normProf = profileName ? profileName.replace(/[\s\-_]/g, '').toUpperCase() : cleanNorm;
+
+        if (settings?.iotProfileToFrameMapping) {
+          for (const [p, f] of Object.entries(settings.iotProfileToFrameMapping)) {
+            const pNorm = String(p).replace(/[\s\-_]/g, '').toUpperCase();
+            if (pNorm === normProf || (profileName && pNorm === profileName.replace(/[\s\-_]/g, '').toUpperCase())) {
+              frameNo = String(f).trim().toUpperCase();
+              if (!profileName) profileName = p;
+              break;
+            }
+          }
+        }
+
+        if (!frameNo && settings?.frameToIotProfileMapping) {
+          for (const [f, p] of Object.entries(settings.frameToIotProfileMapping)) {
+            const pNorm = String(p).replace(/[\s\-_]/g, '').toUpperCase();
+            if (pNorm === normProf || (profileName && pNorm === profileName.replace(/[\s\-_]/g, '').toUpperCase())) {
+              frameNo = String(f).trim().toUpperCase();
+              if (!profileName) profileName = String(p);
+              break;
+            }
+          }
+        }
+
+        if (!frameNo && settings?.iotProfileToFrameMapping) {
+          const entries = Object.entries(settings.iotProfileToFrameMapping);
+          if (entries.length === 1) {
+            profileName = profileName || entries[0][0];
+            frameNo = String(entries[0][1]).trim().toUpperCase();
+          }
+        }
+        if (!frameNo && settings?.frameToIotProfileMapping) {
+          const entries = Object.entries(settings.frameToIotProfileMapping);
+          if (entries.length === 1) {
+            frameNo = String(entries[0][0]).trim().toUpperCase();
+            profileName = profileName || String(entries[0][1]);
+          }
+        }
+      }
+
+      if (frameNo && !rfNo) {
+        const eff = resolveEffectiveMappingForDate(
+          selectedDate,
+          settings?.iotMachineAllocationPeriods || [],
+          settings?.iotMachineMappingByDate || {},
+          settings?.iotMachineMapping || {}
+        );
+        if (eff[frameNo]) {
+          rfNo = eff[frameNo];
+        } else if (settings?.iotMachineMapping?.[frameNo]) {
+          rfNo = settings.iotMachineMapping[frameNo];
+        } else if (settings?.machineToMachineMapping?.[frameNo]) {
+          rfNo = settings.machineToMachineMapping[frameNo];
+        } else {
+          const num = parseInt(frameNo.replace(/\D/g, ''), 10);
+          if (!isNaN(num)) rfNo = `RF${num}`;
+        }
+      }
+
+      if (rfNo && !frameNo) {
+        for (const [f, r] of Object.entries(settings?.iotMachineMapping || {})) {
+          if (r === rfNo || r === `RF${parseInt(rfNo.replace(/\D/g, ''), 10)}`) {
+            frameNo = f;
+            break;
+          }
+        }
+        if (!frameNo) {
+          const num = parseInt(rfNo.replace(/\D/g, ''), 10);
+          if (!isNaN(num)) frameNo = `SP${String(num).padStart(3, '0')}`;
+        }
+      }
+
+      const liveMachines = overview?.machines || [];
+      let telemetry: any = null;
+      if (rfNo) {
+        const pInt = parseInt(rfNo.replace(/\D/g, ''), 10);
+        telemetry = liveMachines.find((m: any) => {
+          const mId = String(m.machine || m.machineId || '').trim().toUpperCase();
+          const mInt = parseInt(mId.replace(/\D/g, ''), 10);
+          return mId === rfNo || (!isNaN(mInt) && !isNaN(pInt) && mInt === pInt);
         });
       }
-    }
 
-    return Array.from(rfMap.values());
-  }, [employeeMetrics, resolveMachineInfo, mappings, settings]);
+      const liveProd = telemetry ? Number((telemetry.shiftProduction || 0).toFixed(2)) : 0;
+      const targetProd = telemetry ? Number((telemetry.shiftTargetProduction || telemetry.shiftProduction || 0).toFixed(2)) : 0;
+      const yieldPct = telemetry
+        ? Number((telemetry.yieldPercent || (targetProd > 0 ? (liveProd / targetProd) * 100 : 100)).toFixed(1))
+        : 100;
+      const waste = telemetry ? Number((telemetry.shiftWaste || 0).toFixed(2)) : 0;
+      const breaks = telemetry ? Number(telemetry.totalEndBreakCount || 0) : 0;
 
-  const totalLiveProduction = useMemo(() => {
-    if (assignedMachineMetrics.length > 0) {
-      const sum = assignedMachineMetrics.reduce((acc, m) => acc + (m.liveProduction || 0), 0);
-      if (sum > 0) return Number(sum.toFixed(2));
-    }
-    return totalProductionOutput;
-  }, [assignedMachineMetrics, totalProductionOutput]);
-
-  const assignedMachinesLabel = useMemo(() => {
-    if (!assignedMachineMetrics.length) return '';
-    return assignedMachineMetrics.map(m => m.frameNo ? `${m.frameNo} (${m.rfNo})` : m.rfNo).join(', ');
-  }, [assignedMachineMetrics]);
-
-  const avgAssignedYield = useMemo(() => {
-    if (!assignedMachineMetrics.length) return 100;
-    const sum = assignedMachineMetrics.reduce((acc, m) => acc + (m.yieldPercent || 100), 0);
-    return Math.round(sum / assignedMachineMetrics.length);
-  }, [assignedMachineMetrics]);
-
-  const totalAssignedTarget = useMemo(() => {
-    return Number(assignedMachineMetrics.reduce((acc, m) => acc + (m.targetProduction || 0), 0).toFixed(1));
-  }, [assignedMachineMetrics]);
-
-  const machineOptions = useMemo(() => {
-    const list: Array<{ value: string; label: string }> = [];
-    const added = new Set<string>();
-
-    // 1. All unique machines from employeeMetrics resolved
-    employeeMetrics.forEach(m => {
-      const info = resolveMachineInfo(m.machineId);
-      const val = m.machineId;
-      if (val && !added.has(val)) {
-        added.add(val);
-        const lbl = info.frameNo ? `${info.frameNo} (${info.rfNo || val}) · ${val}` : val;
-        list.push({ value: val, label: lbl });
-      }
-    });
-
-    // 2. Add mapped frames like SP044
-    if (settings?.frameToIotProfileMapping) {
-      Object.keys(settings.frameToIotProfileMapping).forEach(f => {
-        if (!added.has(f)) {
-          added.add(f);
-          const rf = settings?.iotMachineMapping?.[f] || `RF${parseInt(f.replace(/\D/g, ''), 10) || ''}`;
-          list.push({ value: f, label: `${f} (${rf})` });
-        }
-      });
-    }
-
-    // 3. Add machines from machines master
-    machines.forEach(m => {
-      if (!added.has(m.machineId)) {
-        added.add(m.machineId);
-        list.push({ value: m.machineId, label: `${m.machineName || m.machineId} (${m.machineId})` });
-      }
-    });
-
-    return list;
-  }, [employeeMetrics, machines, settings, resolveMachineInfo]);
-
-  // Filtered metrics by search query & machine dropdown
-  const filteredMetrics = useMemo(() => {
-    return employeeMetrics.filter(m => {
-      const info = resolveMachineInfo(m.machineId);
-      const matchMachine = !machineId ||
-        m.machineId.toUpperCase() === machineId.toUpperCase() ||
-        info.frameNo.toUpperCase() === machineId.toUpperCase() ||
-        info.rfNo.toUpperCase() === machineId.toUpperCase();
-
-      const matchSearch = !searchQuery.trim() ||
-        (m.employeeId && m.employeeId.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (m.employeeName && m.employeeName.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (m.machineId && m.machineId.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (info.frameNo && info.frameNo.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (info.rfNo && info.rfNo.toLowerCase().includes(searchQuery.toLowerCase()));
-
-      return matchMachine && matchSearch;
-    });
-  }, [employeeMetrics, searchQuery, machineId, resolveMachineInfo]);
-
-  // Tap Details Modal Target (reactive to live breakTelemetry updates)
-  const [tapModalTarget, setTapModalTarget] = useState<{
-    metric: EmployeeMetric;
-    hourIso?: string;
-    hourlyFallback?: { hour: string; rounds: number; avgGapMinutes: number; taps?: EmployeeTapDetail[] };
-  } | null>(null);
+      return {
+        rawId,
+        frameNo: frameNo || clean,
+        rfNo: rfNo || telemetry?.machineId || telemetry?.machine || clean,
+        profileName: profileName || '',
+        side,
+        telemetry,
+        liveProduction: liveProd,
+        targetProduction: targetProd,
+        yieldPercent: yieldPct,
+        runStatus: (telemetry?.runStatus || 'STOP') as 'RUN' | 'DOFF' | 'STOP' | 'OFFLINE',
+        speed: telemetry?.spindleSpeedCurrent || telemetry?.speed || 0,
+        count: telemetry?.count || '',
+        waste,
+        breaks
+      };
+    },
+    [mappings, settings, overview, selectedDate]
+  );
 
   const deviceToStationMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -777,15 +727,13 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     (m: EmployeeMetric) => {
       const info = resolveMachineInfo(m.machineId);
       const rfKey = (info.rfNo || '').toUpperCase();
-      const side = info.side; // 'LH' | 'RH' | ''
+      const side = info.side;
       const tel = rfKey ? breakTelemetry[rfKey] : undefined;
 
-      // Live overview snapshot only matches selectedDate (or Today live mode)
       const isTodayView = selectedDate === todayStr;
       const ovDate = overview?.shiftDate ? String(overview.shiftDate).slice(0, 10) : '';
       const overviewMatchesSelected = isTodayView || (!!ovDate && ovDate === selectedDate);
 
-      // Side-specific timestamped breaks (ms)
       let sideBreakTimes: number[] = [];
       let totalSideBreaks = 0;
       let avgSideEm = 0;
@@ -794,11 +742,11 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         if (side === 'LH') {
           sideBreakTimes = tel.leftBreakTimes || [];
           totalSideBreaks = tel.leftTotalBreaks || sideBreakTimes.length;
-          avgSideEm = isTodayView ? (tel.latestEmLeft || tel.avgEmLeft || 0) : (tel.avgEmLeft || tel.latestEmLeft || 0);
+          avgSideEm = isTodayView ? tel.latestEmLeft || tel.avgEmLeft || 0 : tel.avgEmLeft || tel.latestEmLeft || 0;
         } else if (side === 'RH') {
           sideBreakTimes = tel.rightBreakTimes || [];
           totalSideBreaks = tel.rightTotalBreaks || sideBreakTimes.length;
-          avgSideEm = isTodayView ? (tel.latestEmRight || tel.avgEmRight || 0) : (tel.avgEmRight || tel.latestEmRight || 0);
+          avgSideEm = isTodayView ? tel.latestEmRight || tel.avgEmRight || 0 : tel.avgEmRight || tel.latestEmRight || 0;
         } else {
           sideBreakTimes = [...(tel.leftBreakTimes || []), ...(tel.rightBreakTimes || [])].sort((a, b) => a - b);
           totalSideBreaks = (tel.leftTotalBreaks || 0) + (tel.rightTotalBreaks || 0);
@@ -831,7 +779,6 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         const hKey = !isNaN(hMs) ? new Date(getIstHourStartMs(hMs)).toISOString() : hourIso;
         const hBucket = tel?.hourly?.[hKey];
         if (!hBucket) {
-          // Count directly from sideBreakTimes if available
           const cnt = !isNaN(hMs) ? countSortedInWindow(sideBreakTimes, hMs, hMs + 3600000) : 0;
           return { breaks: cnt, em: avgSideEm };
         }
@@ -859,48 +806,592 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     [resolveMachineInfo, breakTelemetry, overview?.shiftDate, selectedDate, todayStr]
   );
 
-  // Open Tap Modal
-  const openTapDetailsModal = (
-    m: EmployeeMetric,
-    hourlyItem?: { hour: string; rounds: number; avgGapMinutes: number; taps?: EmployeeTapDetail[] }
-  ) => {
-    setTapModalTarget({
-      metric: m,
-      hourIso: hourlyItem?.hour,
-      hourlyFallback: hourlyItem
-    });
-  };
+  // Determine current shift timeline (start hour, elapsed, live status)
+  const shiftTimeline = useMemo(() => {
+    const nowIst = getIstNowComponents();
+    const isToday = selectedDate === todayStr;
 
-  const closeTapModal = () => setTapModalTarget(null);
+    const sMatch = shiftName ? shiftName.match(/\d+/) : null;
+    const explicitShift = sMatch ? (Number(sMatch[0]) as 1 | 2 | 3) : null;
+    const ovShift = overview?.shift === 1 || overview?.shift === 2 || overview?.shift === 3 ? overview.shift : null;
+
+    const activeShiftNum: 1 | 2 | 3 = explicitShift || (isToday ? nowIst.shiftNum : ovShift || 1);
+    const startHour = activeShiftNum === 1 ? 6 : activeShiftNum === 2 ? 14 : 22;
+    const windowText =
+      activeShiftNum === 1 ? '06:00 – 14:00' : activeShiftNum === 2 ? '14:00 – 22:00' : '22:00 – 06:00';
+    const displayLabel = shiftName ? `${shiftName} (${windowText})` : `Shift ${activeShiftNum} ${windowText}`;
+    const headingLabel = shiftName ? `${shiftName} ${windowText}` : `Shift ${activeShiftNum} ${windowText}`;
+
+    const isLiveShift = isToday && (!explicitShift || explicitShift === nowIst.shiftNum);
+    let elapsedMinutes = 480;
+    let liveHourIndex = -1;
+
+    if (isLiveShift) {
+      let diffHours = nowIst.hour - startHour;
+      if (diffHours < 0) diffHours += 24;
+      if (diffHours >= 0 && diffHours < 8) {
+        elapsedMinutes = Math.max(15, diffHours * 60 + nowIst.minute);
+        liveHourIndex = diffHours;
+      }
+    }
+
+    const remainingMinutes = Math.max(0, 480 - elapsedMinutes);
+    const hours = Array.from({ length: 8 }, (_, idx) => {
+      const hStart = (startHour + idx) % 24;
+      const hEnd = (hStart + 1) % 24;
+      return {
+        index: idx,
+        code: `H${idx + 1}`,
+        clockHour: hStart,
+        range: `${String(hStart).padStart(2, '0')}–${String(hEnd).padStart(2, '0')}`,
+        isLiveHour: isLiveShift && idx === liveHourIndex,
+        isPending: isLiveShift && idx > liveHourIndex
+      };
+    });
+
+    return {
+      activeShiftNum,
+      startHour,
+      windowText,
+      displayLabel,
+      headingLabel,
+      isLiveShift,
+      elapsedMinutes,
+      totalMinutes: 480,
+      remainingMinutes,
+      elapsedHours: elapsedMinutes / 60,
+      liveHourIndex,
+      hours
+    };
+  }, [shiftName, selectedDate, todayStr, overview?.shift]);
+
+  // Step 1: Consolidate employeeMetrics to ONE ROW PER OPERATOR (Single Source of Truth)
+  const consolidatedOperators = useMemo<ConsolidatedOperatorRow[]>(() => {
+    const grouped = new Map<string, EmployeeMetric[]>();
+    employeeMetrics.forEach(m => {
+      const key = String(m.employeeId || m.employeeName || 'UNKNOWN').trim();
+      const arr = grouped.get(key) || [];
+      arr.push(m);
+      grouped.set(key, arr);
+    });
+
+    // Determine how many distinct operators share each RF frame so frame production is never double-counted
+    const rfSharers = new Map<string, Set<string>>();
+    grouped.forEach((list, empKey) => {
+      list.forEach(m => {
+        const info = resolveMachineInfo(m.machineId);
+        const rf = (info.rfNo || '').toUpperCase();
+        if (rf) {
+          const s = rfSharers.get(rf) || new Set<string>();
+          s.add(empKey);
+          rfSharers.set(rf, s);
+        }
+      });
+    });
+
+    const expectedPerOp = Math.max(1, effectiveTargets.roundsPerHr * shiftTimeline.elapsedHours);
+    const nowMs = Date.now();
+    const rows: ConsolidatedOperatorRow[] = [];
+
+    grouped.forEach((list, empKey) => {
+      const first = list[0];
+      const displayName = employeeDisplayName(first.employeeId, first.employeeName);
+      const initials = employeeInitials(first.employeeId, first.employeeName);
+
+      const frameSet = new Set<string>();
+      const rawIdSet = new Set<string>();
+      const deviceBadgeSet = new Set<string>();
+      const rfMapForEmAndBreaks = new Map<string, ReturnType<typeof resolveMachineInfo>>();
+
+      let lhRounds = 0;
+      let rhRounds = 0;
+      let otherRounds = 0;
+      let weightedGapSum = 0;
+      let totalRoundsForGap = 0;
+      let gapFallbackSum = 0;
+      let lastTapMs = 0;
+      let maxReportedIdle = 0;
+
+      list.forEach(m => {
+        const info = resolveMachineInfo(m.machineId);
+        const rCount = m.roundsCompleted ?? m.rounds ?? 0;
+        const side = info.side;
+
+        if (m.machineId) rawIdSet.add(m.machineId.toUpperCase());
+        if (info.rfNo) {
+          const rfUpper = info.rfNo.toUpperCase();
+          frameSet.add(rfUpper);
+          rfMapForEmAndBreaks.set(rfUpper, info);
+        }
+
+        const stationBase = resolveTapStationNode(undefined, m.machineId, true);
+        if (stationBase && stationBase !== '—') {
+          deviceBadgeSet.add(side ? `${stationBase} · ${side}` : stationBase);
+        }
+
+        if (side === 'LH') {
+          lhRounds += rCount;
+        } else if (side === 'RH') {
+          rhRounds += rCount;
+        } else if (m.taps && m.taps.length > 0) {
+          let tLh = 0;
+          let tRh = 0;
+          let tOther = 0;
+          m.taps.forEach(t => {
+            const dSide = detectSideFromRaw(t.deviceId || m.machineId);
+            if (dSide === 'LH') tLh++;
+            else if (dSide === 'RH') tRh++;
+            else tOther++;
+          });
+          lhRounds += tLh;
+          rhRounds += tRh;
+          otherRounds += Math.max(0, rCount - tLh - tRh);
+          if (tOther > 0 && rCount === 0) otherRounds += tOther;
+        } else {
+          otherRounds += rCount;
+        }
+
+        const gap = Number(m.avgGapMinutes || 0);
+        if (rCount > 0 && gap > 0) {
+          weightedGapSum += gap * rCount;
+          totalRoundsForGap += rCount;
+        }
+        gapFallbackSum += gap;
+
+        if (m.idleMinutes && m.idleMinutes > maxReportedIdle) {
+          maxReportedIdle = m.idleMinutes;
+        }
+
+        const candTimes: Array<string | null | undefined> = [
+          m.lastTapTime,
+          m.lastActiveTime,
+          ...(m.taps || []).map(t => t.time),
+          ...(m.hourly || []).flatMap(h => (h.taps || []).map(t => t.time))
+        ];
+        candTimes.forEach(ts => {
+          if (!ts) return;
+          const ms = Date.parse(ts);
+          if (!isNaN(ms) && ms > lastTapMs) lastTapMs = ms;
+        });
+      });
+
+      const totalRounds = lhRounds + rhRounds + otherRounds;
+      const avgGap =
+        totalRoundsForGap > 0
+          ? Number((weightedGapSum / totalRoundsForGap).toFixed(1))
+          : list.length
+          ? Number((gapFallbackSum / list.length).toFixed(1))
+          : 0;
+
+      // Deduplicated EM (L · R), Breaks (L · R), and Production across unique assigned RF frames
+      const emLValues: number[] = [];
+      const emRValues: number[] = [];
+      let brkL = 0;
+      let brkR = 0;
+      let prodKg = 0;
+      let targetKg = 0;
+      const isTodayView = selectedDate === todayStr;
+
+      rfMapForEmAndBreaks.forEach((info, rfKey) => {
+        const sharerCount = Math.max(1, rfSharers.get(rfKey)?.size || 1);
+        prodKg += (info.liveProduction || 0) / sharerCount;
+        targetKg += (info.targetProduction || 0) / sharerCount;
+
+        const tel = breakTelemetry[rfKey];
+        if (tel) {
+          brkL += tel.leftTotalBreaks || tel.leftBreakTimes?.length || 0;
+          brkR += tel.rightTotalBreaks || tel.rightBreakTimes?.length || 0;
+          const eL = isTodayView ? tel.latestEmLeft || tel.avgEmLeft || 0 : tel.avgEmLeft || tel.latestEmLeft || 0;
+          const eR = isTodayView ? tel.latestEmRight || tel.avgEmRight || 0 : tel.avgEmRight || tel.latestEmRight || 0;
+          if (eL > 0) emLValues.push(eL);
+          if (eR > 0) emRValues.push(eR);
+        } else if (info.telemetry?.sides) {
+          const sL = info.telemetry.sides.find((s: any) => String(s.side).toUpperCase() === 'L');
+          const sR = info.telemetry.sides.find((s: any) => String(s.side).toUpperCase() === 'R');
+          if (sL) {
+            brkL += Number(sL.endBreakCount || 0);
+            if (Number(sL.endMendingTime || 0) > 0) emLValues.push(Number(sL.endMendingTime));
+          }
+          if (sR) {
+            brkR += Number(sR.endBreakCount || 0);
+            if (Number(sR.endMendingTime || 0) > 0) emRValues.push(Number(sR.endMendingTime));
+          }
+        }
+      });
+
+      const emL = emLValues.length ? Number((emLValues.reduce((a, b) => a + b, 0) / emLValues.length).toFixed(1)) : 0;
+      const emR = emRValues.length ? Number((emRValues.reduce((a, b) => a + b, 0) / emRValues.length).toFixed(1)) : 0;
+      const emAvg = emL > 0 && emR > 0 ? (emL + emR) / 2 : emL || emR || 0;
+
+      const computedIdleMins =
+        shiftTimeline.isLiveShift && lastTapMs > 0
+          ? Math.max(0, Math.floor((nowMs - lastTapMs) / 60000))
+          : Math.round(maxReportedIdle);
+
+      const isIdleWarning = shiftTimeline.isLiveShift && computedIdleMins > effectiveTargets.idleLimitMin;
+
+      const { total: score } = computeComponentScores(
+        totalRounds,
+        expectedPerOp,
+        avgGap,
+        emAvg,
+        effectiveTargets
+      );
+
+      const sortedFrames = Array.from(frameSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+      rows.push({
+        employeeId: empKey,
+        displayName,
+        initials,
+        frames: sortedFrames,
+        rawMachineIds: Array.from(rawIdSet),
+        deviceBadges: Array.from(deviceBadgeSet),
+        lhRounds,
+        rhRounds,
+        otherRounds,
+        totalRounds,
+        avgGap,
+        emL,
+        emR,
+        brkL,
+        brkR,
+        productionKg: Number(prodKg.toFixed(0)),
+        targetKg: Number(targetKg.toFixed(0)),
+        lastTapMs,
+        lastTapStr: lastTapMs > 0 ? formatIstTime(new Date(lastTapMs), false) : '—',
+        idleMins: computedIdleMins,
+        isIdleWarning,
+        score,
+        subMetrics: list
+      });
+    });
+
+    return rows.sort((a, b) => b.totalRounds - a.totalRounds || a.displayName.localeCompare(b.displayName));
+  }, [
+    employeeMetrics,
+    resolveMachineInfo,
+    resolveTapStationNode,
+    breakTelemetry,
+    selectedDate,
+    todayStr,
+    effectiveTargets,
+    shiftTimeline.elapsedHours,
+    shiftTimeline.isLiveShift
+  ]);
+
+  // Machine & Operator filter options derived cleanly
+  const machineOptions = useMemo(() => {
+    const list: Array<{ value: string; label: string }> = [];
+    const seen = new Set<string>();
+    consolidatedOperators.forEach(op => {
+      op.frames.forEach(rf => {
+        if (!seen.has(rf)) {
+          seen.add(rf);
+          list.push({ value: rf, label: rf });
+        }
+      });
+    });
+    machines.forEach(m => {
+      if (m.machineId && !seen.has(m.machineId)) {
+        seen.add(m.machineId);
+        list.push({ value: m.machineId, label: m.machineName || m.machineId });
+      }
+    });
+    return list.sort((a, b) => a.value.localeCompare(b.value, undefined, { numeric: true }));
+  }, [consolidatedOperators, machines]);
+
+  const filteredOperators = useMemo(() => {
+    return consolidatedOperators.filter(op => {
+      if (employeeId && op.employeeId !== employeeId) return false;
+      if (machineId) {
+        const upper = machineId.toUpperCase();
+        const matchFrame = op.frames.some(f => f.toUpperCase() === upper);
+        const matchRaw = op.rawMachineIds.some(r => r.toUpperCase() === upper);
+        if (!matchFrame && !matchRaw) return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase().trim();
+        const hit =
+          op.displayName.toLowerCase().includes(q) ||
+          op.employeeId.toLowerCase().includes(q) ||
+          op.frames.some(f => f.toLowerCase().includes(q)) ||
+          op.deviceBadges.some(d => d.toLowerCase().includes(q));
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [consolidatedOperators, employeeId, machineId, searchQuery]);
+
+  // Single-source-of-truth shift totals (drives KPIs + Shift Total Footer + Hour-by-Hour summary)
+  const shiftSummary = useMemo(() => {
+    const ops = filteredOperators;
+    const opCount = ops.length;
+    const lhRounds = ops.reduce((s, o) => s + o.lhRounds, 0);
+    const rhRounds = ops.reduce((s, o) => s + o.rhRounds, 0);
+    const totalRounds = ops.reduce((s, o) => s + o.totalRounds, 0);
+
+    const expectedPerOp = Math.max(1, Math.round(effectiveTargets.roundsPerHr * shiftTimeline.elapsedHours));
+    const expectedTotal = Math.max(opCount, expectedPerOp * opCount);
+    const pacePct = expectedTotal > 0 ? Math.round((totalRounds / expectedTotal) * 100) : 0;
+    const avgPerOp = opCount > 0 ? Math.round(totalRounds / opCount) : 0;
+
+    const avgGap =
+      opCount > 0 ? Number((ops.reduce((s, o) => s + o.avgGap, 0) / opCount).toFixed(1)) : 0;
+    const withinGapCount = ops.filter(o => o.avgGap > 0 && o.avgGap <= effectiveTargets.targetGapMin).length;
+
+    const emLList = ops.map(o => o.emL).filter(v => v > 0);
+    const emRList = ops.map(o => o.emR).filter(v => v > 0);
+    const avgEmL = emLList.length ? Number((emLList.reduce((a, b) => a + b, 0) / emLList.length).toFixed(2)) : 0;
+    const avgEmR = emRList.length ? Number((emRList.reduce((a, b) => a + b, 0) / emRList.length).toFixed(2)) : 0;
+    const avgEmBoth = avgEmL > 0 && avgEmR > 0 ? (avgEmL + avgEmR) / 2 : avgEmL || avgEmR || 0;
+
+    const brkL = ops.reduce((s, o) => s + o.brkL, 0);
+    const brkR = ops.reduce((s, o) => s + o.brkR, 0);
+
+    // Operator assigned production vs total live machine floor stats
+    const assignedProdKg = ops.reduce((s, o) => s + o.productionKg, 0);
+    const assignedTargetKg = ops.reduce((s, o) => s + o.targetKg, 0);
+
+    const floorMachines = overview?.machines || [];
+    const floorProdKg = Math.round(floorMachines.reduce((s: number, m: any) => s + Number(m.shiftProduction || 0), 0));
+    const floorTargetKg = Math.round(
+      floorMachines.reduce((s: number, m: any) => s + Number(m.shiftTargetProduction || m.shiftProduction || 0), 0)
+    );
+    const fallbackProdRowsKg = Math.round(productionRows.reduce((s, r) => s + (Number(r.productionOutput) || 0), 0));
+
+    const prodKg = assignedProdKg > 0 ? assignedProdKg : floorProdKg || fallbackProdRowsKg;
+    const prodTargetKg = assignedTargetKg > 0 ? assignedTargetKg : floorTargetKg || prodKg;
+    const prodPct = prodTargetKg > 0 ? Math.round((prodKg / prodTargetKg) * 100) : 0;
+
+    const runningCount = floorMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'RUN').length;
+    const doffingCount = floorMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'DOFF').length;
+    const stoppedCount = floorMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'STOP').length;
+
+    const scoreParts = computeComponentScores(
+      opCount > 0 ? totalRounds / opCount : 0,
+      expectedPerOp,
+      avgGap,
+      avgEmBoth,
+      effectiveTargets
+    );
+
+    return {
+      opCount,
+      lhRounds,
+      rhRounds,
+      totalRounds,
+      expectedTotal,
+      pacePct,
+      avgPerOp,
+      avgGap,
+      withinGapCount,
+      avgEmL,
+      avgEmR,
+      brkL,
+      brkR,
+      prodKg,
+      prodTargetKg,
+      prodPct,
+      runningCount,
+      doffingCount,
+      stoppedCount,
+      scoreParts
+    };
+  }, [filteredOperators, effectiveTargets, shiftTimeline.elapsedHours, overview?.machines, productionRows]);
+
+  // Unique live machine summary for Production Dialog
+  const assignedMachineMetrics = useMemo(() => {
+    const rfMap = new Map<string, any>();
+    employeeMetrics.forEach(m => {
+      const info = resolveMachineInfo(m.machineId);
+      if (info.rfNo && !rfMap.has(info.rfNo)) {
+        rfMap.set(info.rfNo, {
+          ...info,
+          operatorId: m.employeeId,
+          operatorName: m.employeeName
+        });
+      }
+    });
+    return Array.from(rfMap.values());
+  }, [employeeMetrics, resolveMachineInfo]);
+
+  const totalLiveProduction = shiftSummary.prodKg;
+  const totalAssignedTarget = shiftSummary.prodTargetKg;
+  const avgAssignedYield = shiftSummary.prodPct || 100;
+
+  // Alerts for "NEEDS ATTENTION" panel
+  const attentionAlerts = useMemo(() => {
+    const items: Array<{ tone: 'error' | 'warning'; title: string; detail: string }> = [];
+
+    filteredOperators.forEach(op => {
+      if (op.isIdleWarning) {
+        items.push({
+          tone: 'error',
+          title: `${op.displayName} has not tapped for ${op.idleMins} min`,
+          detail: `Idle limit is ${effectiveTargets.idleLimitMin} min · last tap ${op.lastTapStr}`
+        });
+      }
+    });
+
+    const highEmOps = [...filteredOperators]
+      .filter(op => Math.max(op.emL, op.emR) > effectiveTargets.targetEmMin)
+      .sort((a, b) => Math.max(b.emL, b.emR) - Math.max(a.emL, a.emR))
+      .slice(0, 2);
+
+    highEmOps.forEach(op => {
+      const worstSide = op.emR >= op.emL ? 'RH' : 'LH';
+      const worstVal = Math.max(op.emL, op.emR).toFixed(1);
+      items.push({
+        tone: 'warning',
+        title: `${op.displayName} ${worstSide} end-mending ${worstVal} min`,
+        detail: `Target is ${effectiveTargets.targetEmMin.toFixed(1)} min`
+      });
+    });
+
+    // Stopped frames belonging to filtered operators
+    const rfToOwner = new Map<string, string>();
+    filteredOperators.forEach(op => {
+      op.frames.forEach(f => rfToOwner.set(f.toUpperCase(), op.displayName));
+    });
+
+    const stoppedFrames = (overview?.machines || []).filter((m: any) => {
+      const rf = String(m.machine || m.machineId || '').toUpperCase();
+      return String(m.runStatus || '').toUpperCase() === 'STOP' && (rfToOwner.size === 0 || rfToOwner.has(rf));
+    });
+
+    stoppedFrames.slice(0, 2).forEach((m: any) => {
+      const rf = String(m.machine || m.machineId || '').toUpperCase();
+      const owner = rfToOwner.get(rf);
+      items.push({
+        tone: 'warning',
+        title: `${rf} is stopped`,
+        detail: owner ? `Frame in ${owner} section · Speed 0 rpm` : `Speed 0 rpm · Check machine status`
+      });
+    });
+
+    return items.slice(0, 5);
+  }, [filteredOperators, effectiveTargets, overview?.machines]);
+
+  // Hour-by-Hour (H1..H8) Aggregated Matrix
+  const hourlyMatrix = useMemo(() => {
+    const activeRfSet = new Set<string>();
+    filteredOperators.forEach(op => op.frames.forEach(rf => activeRfSet.add(rf.toUpperCase())));
+
+    const uniqueBreakRfs = Array.from(activeRfSet);
+    const liveMachines = (overview?.machines || []).filter((m: any) => {
+      if (activeRfSet.size === 0) return true;
+      const rf = String(m.machine || m.machineId || '').toUpperCase();
+      return activeRfSet.has(rf);
+    });
+
+    // Compute per-clock-hour rounds across filteredOperators
+    const clockRounds = new Map<number, number>();
+    filteredOperators.forEach(op => {
+      op.subMetrics.forEach(m => {
+        if (m.taps && m.taps.length > 0) {
+          m.taps.forEach(t => {
+            const ms = Date.parse(t.time);
+            if (!isNaN(ms)) {
+              const hr = getIstClockHour(getIstHourStartMs(ms));
+              clockRounds.set(hr, (clockRounds.get(hr) || 0) + 1);
+            }
+          });
+        } else if (m.hourly && m.hourly.length > 0) {
+          m.hourly.forEach(h => {
+            const ms = Date.parse(h.hour);
+            if (!isNaN(ms)) {
+              const hr = getIstClockHour(getIstHourStartMs(ms));
+              clockRounds.set(hr, (clockRounds.get(hr) || 0) + (h.rounds || 0));
+            }
+          });
+        }
+      });
+    });
+
+    // Compute per-clock-hour EM & breaks from breakTelemetry
+    const clockTel = new Map<number, { emL: number[]; emR: number[]; brkL: number; brkR: number }>();
+    uniqueBreakRfs.forEach(rf => {
+      const tel = breakTelemetry[rf];
+      if (!tel?.hourly) return;
+      Object.values(tel.hourly).forEach(bucket => {
+        const hr = getIstClockHour(bucket.hourStartMs);
+        const cur = clockTel.get(hr) || { emL: [], emR: [], brkL: 0, brkR: 0 };
+        if (bucket.emLeft > 0) cur.emL.push(bucket.emLeft);
+        if (bucket.emRight > 0) cur.emR.push(bucket.emRight);
+        cur.brkL += bucket.breaksLeft || 0;
+        cur.brkR += bucket.breaksRight || 0;
+        clockTel.set(hr, cur);
+      });
+    });
+
+    return shiftTimeline.hours.map((hInfo, idx) => {
+      const roundsVal = hInfo.isPending ? null : clockRounds.get(hInfo.clockHour) ?? 0;
+      const telBucket = clockTel.get(hInfo.clockHour);
+      const emLVal = hInfo.isPending
+        ? null
+        : telBucket && telBucket.emL.length
+        ? Number((telBucket.emL.reduce((a, b) => a + b, 0) / telBucket.emL.length).toFixed(1))
+        : 0;
+      const emRVal = hInfo.isPending
+        ? null
+        : telBucket && telBucket.emR.length
+        ? Number((telBucket.emR.reduce((a, b) => a + b, 0) / telBucket.emR.length).toFixed(1))
+        : 0;
+      const brkLVal = hInfo.isPending ? null : telBucket?.brkL ?? 0;
+      const brkRVal = hInfo.isPending ? null : telBucket?.brkR ?? 0;
+
+      // hourWiseProduction uses 1-based shift hour (1..8)
+      const shiftHrNumber = idx + 1;
+      let prodSum = 0;
+      liveMachines.forEach((m: any) => {
+        const hp = (m.hourWiseProduction || []).find((x: any) => Number(x.hour) === shiftHrNumber);
+        if (hp) prodSum += Number(hp.production || 0);
+      });
+      const prodVal = hInfo.isPending ? null : Math.round(prodSum);
+
+      return {
+        ...hInfo,
+        rounds: roundsVal,
+        emL: emLVal,
+        emR: emRVal,
+        brkL: brkLVal,
+        brkR: brkRVal,
+        prod: prodVal
+      };
+    });
+  }, [filteredOperators, overview?.machines, breakTelemetry, shiftTimeline.hours]);
+
+  // Tap Details Modal Target (supports combined consolidated operator OR single metric)
+  const [tapModalOperator, setTapModalOperator] = useState<ConsolidatedOperatorRow | null>(null);
+
+  const openTapDetailsModal = (op: ConsolidatedOperatorRow) => {
+    setTapModalOperator(op);
+  };
+  const closeTapModal = () => setTapModalOperator(null);
 
   const selectedTapModal: TapModalState | null = useMemo(() => {
-    if (!tapModalTarget) return null;
-    const { metric: m, hourIso, hourlyFallback } = tapModalTarget;
-    const { info, side, sideLabel, sideShort, sideBreakTimes, totalSideBreaks, avgSideEm, getHourStats } =
-      getOperatorSideTelemetry(m);
+    if (!tapModalOperator) return null;
+    const mList = tapModalOperator.subMetrics;
+    const rawAllTaps: Array<EmployeeTapDetail & { machineIdContext: string }> = [];
 
-    // Build chronological deduplicated tap list across the operator's duty so next-tap break windows stay accurate even inside 1-hour view
-    let rawAllTaps: EmployeeTapDetail[] = m.taps ? [...m.taps] : [];
-    if (!rawAllTaps.length && m.hourly?.length) {
-      rawAllTaps = m.hourly.flatMap(h => h.taps || []);
-    }
-    if (hourlyFallback?.taps?.length && !rawAllTaps.length) {
-      rawAllTaps = [...hourlyFallback.taps];
-    }
+    mList.forEach(m => {
+      let taps = m.taps ? [...m.taps] : [];
+      if (!taps.length && m.hourly?.length) {
+        taps = m.hourly.flatMap(h => h.taps || []);
+      }
+      taps.forEach(t => rawAllTaps.push({ ...t, machineIdContext: m.machineId }));
+    });
 
     const tapSeen = new Set<string>();
     const dedupedRaw = rawAllTaps.filter(t => {
-      const key = `${t.time || ''}|${t.tapNumber ?? ''}|${t.deviceId || ''}`;
+      const key = `${t.time || ''}|${t.tapNumber ?? ''}|${t.deviceId || t.machineIdContext || ''}`;
       if (tapSeen.has(key)) return false;
       tapSeen.add(key);
       return true;
     });
 
     const sortedAll = [...dedupedRaw].sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
-    const distinctRawNodes = new Set(
-      sortedAll.map(t => String(t.deviceId || '').trim().toUpperCase()).filter(Boolean)
-    );
-    const singleDistinctRawNode = distinctRawNodes.size <= 1;
     const allHourStarts = Array.from(
       new Set(
         sortedAll
@@ -909,65 +1400,40 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
           .map(ms => getIstHourStartMs(ms))
       )
     ).sort((a, b) => a - b);
-    const ordinalMap = resolveHourOrdinals(allHourStarts, shiftName, m.shift);
+
+    const ordinalMap = resolveHourOrdinals(allHourStarts, shiftName, mList[0]?.shift);
+
+    // Build combined break timestamps across operator's frames (sorted)
+    const combinedBreaks: number[] = [];
+    tapModalOperator.frames.forEach(rf => {
+      const tel = breakTelemetry[rf.toUpperCase()];
+      if (tel) {
+        if (tel.leftBreakTimes) combinedBreaks.push(...tel.leftBreakTimes);
+        if (tel.rightBreakTimes) combinedBreaks.push(...tel.rightBreakTimes);
+      }
+    });
+    combinedBreaks.sort((a, b) => a - b);
 
     const enrichedAll: EnrichedTapRow[] = sortedAll.map((tap, idx) => {
       const tapMs = Date.parse(tap.time);
       const nextTap = idx < sortedAll.length - 1 ? sortedAll[idx + 1] : null;
       const nextTapMs = nextTap ? Date.parse(nextTap.time) : NaN;
-      // After tap time until next tap recorded (or end of shift / last recorded break + 1ms)
-      const lastRecordedBreakEnd = sideBreakTimes.length
-        ? sideBreakTimes[sideBreakTimes.length - 1] + 1000
-        : tapMs + 3600000;
-      const windowEndMs = !isNaN(nextTapMs) && nextTapMs > tapMs ? nextTapMs : Math.max(tapMs + 1, lastRecordedBreakEnd);
-      const spindleBreaks = !isNaN(tapMs) ? countSortedInWindow(sideBreakTimes, tapMs, windowEndMs) : 0;
+      const lastBrkEnd = combinedBreaks.length ? combinedBreaks[combinedBreaks.length - 1] + 1000 : tapMs + 3600000;
+      const windowEndMs = !isNaN(nextTapMs) && nextTapMs > tapMs ? nextTapMs : Math.max(tapMs + 1, lastBrkEnd);
+      const spindleBreaks = !isNaN(tapMs) ? countSortedInWindow(combinedBreaks, tapMs, windowEndMs) : 0;
+      const resolvedDeviceId = resolveTapStationNode(tap.deviceId, tap.machineIdContext, true);
+      const side = detectSideFromRaw(tap.deviceId || tap.machineIdContext);
       return {
         ...tap,
         spindleBreaks,
-        resolvedDeviceId: resolveTapStationNode(tap.deviceId, m.machineId, singleDistinctRawNode),
+        resolvedDeviceId,
+        side,
         nextTapTime: nextTap?.time || null
       };
     });
 
-    let activeTaps = enrichedAll;
-    let hourLabel: string | undefined = undefined;
-    let avgGap = m.avgGapMinutes || 0;
-    let modalTotalBreaks = totalSideBreaks;
-    let modalAvgEm = avgSideEm;
-
-    if (hourIso) {
-      const targetHourMs = Date.parse(hourIso);
-      const normTargetStart = !isNaN(targetHourMs) ? getIstHourStartMs(targetHourMs) : NaN;
-      if (!isNaN(normTargetStart)) {
-        activeTaps = enrichedAll.filter(t => getIstHourStartMs(Date.parse(t.time)) === normTargetStart);
-      } else if (hourlyFallback?.taps) {
-        activeTaps = hourlyFallback.taps.map(ht => {
-          const match = enrichedAll.find(et => et.time === ht.time && et.tapNumber === ht.tapNumber);
-          return (
-            match || {
-              ...ht,
-              spindleBreaks: 0,
-              resolvedDeviceId: resolveTapStationNode(ht.deviceId, m.machineId),
-              nextTapTime: null
-            }
-          );
-        });
-      }
-      const ord = !isNaN(normTargetStart)
-        ? ordinalMap.get(normTargetStart) || getShiftOrdinalFromHourStart(normTargetStart, shiftName || m.shift)
-        : null;
-      hourLabel = ord ? `${ord.label} (${ord.timeRange})` : hourIso;
-      avgGap = hourlyFallback?.avgGapMinutes ?? avgGap;
-      const hStats = getHourStats(hourIso);
-      modalTotalBreaks = hStats.breaks;
-      modalAvgEm = hStats.em;
-    } else if (sideBreakTimes.length > 0 && modalTotalBreaks === 0) {
-      modalTotalBreaks = sideBreakTimes.length;
-    }
-
-    // Group activeTaps by hour bucket (segregated 1st Hour, 2nd Hour, ...)
     const groupMap = new Map<number, EnrichedTapRow[]>();
-    activeTaps.forEach(t => {
+    enrichedAll.forEach(t => {
       const ms = Date.parse(t.time);
       const hStart = !isNaN(ms) ? getIstHourStartMs(ms) : 0;
       const list = groupMap.get(hStart) || [];
@@ -980,54 +1446,56 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       const hIso = hStartMs > 0 ? new Date(hStartMs).toISOString() : '';
       const ord =
         hStartMs > 0
-          ? ordinalMap.get(hStartMs) || getShiftOrdinalFromHourStart(hStartMs, shiftName || m.shift, idx + 1)
+          ? ordinalMap.get(hStartMs) || getShiftOrdinalFromHourStart(hStartMs, shiftName || mList[0]?.shift, idx + 1)
           : { index: idx + 1, label: `${getOrdinalLabel(idx + 1)} Hour`, timeRange: '—', shortTime: '—' };
-      const hStats = hIso ? getHourStats(hIso) : { breaks: 0, em: modalAvgEm };
+      const gTaps = groupMap.get(hStartMs) || [];
+      const hKey = hStartMs > 0 ? new Date(hStartMs).toISOString() : '';
+      let hBreaks = 0;
+      const hEms: number[] = [];
+      tapModalOperator.frames.forEach(rf => {
+        const b = breakTelemetry[rf.toUpperCase()]?.hourly?.[hKey];
+        if (b) {
+          hBreaks += (b.breaksLeft || 0) + (b.breaksRight || 0);
+          if (b.emLeft > 0) hEms.push(b.emLeft);
+          if (b.emRight > 0) hEms.push(b.emRight);
+        }
+      });
       return {
         hourStartMs: hStartMs,
         hourIso: hIso,
         ordinalLabel: ord.label,
         timeRange: ord.timeRange,
         shortTime: ord.shortTime,
-        taps: groupMap.get(hStartMs) || [],
-        spindleBreaks: hStats.breaks,
-        em: hStats.em
+        taps: gTaps,
+        spindleBreaks: hBreaks || gTaps.reduce((s, t) => s + t.spindleBreaks, 0),
+        em: hEms.length ? Number((hEms.reduce((a, b) => a + b, 0) / hEms.length).toFixed(2)) : 0
       };
     });
 
-    // Keep full shift EM (avgSideEm / live EM) in full Inspect Taps view rather than replacing with only the tapped hour's EM.
-    const startTime = activeTaps.length ? activeTaps[0].time : null;
-    const endTime = activeTaps.length ? activeTaps[activeTaps.length - 1].time : null;
+    const startTime = enrichedAll.length ? enrichedAll[0].time : null;
+    const endTime = enrichedAll.length ? enrichedAll[enrichedAll.length - 1].time : null;
+    const avgEmBoth =
+      tapModalOperator.emL > 0 && tapModalOperator.emR > 0
+        ? (tapModalOperator.emL + tapModalOperator.emR) / 2
+        : tapModalOperator.emL || tapModalOperator.emR || 0;
 
     return {
-      employeeId: m.employeeId,
-      employeeName: m.employeeName,
-      machineId: info.frameNo
-        ? `${info.frameNo} (${info.rfNo || m.machineId})${info.side ? ' · ' + info.side + ' Side' : ''}`
-        : m.machineId,
-      sideLabel,
-      sideShort: side || sideShort || 'Side',
-      hourLabel,
-      taps: activeTaps,
+      employeeId: tapModalOperator.employeeId,
+      employeeName: tapModalOperator.displayName,
+      machineId: tapModalOperator.frames.join(' · ') || tapModalOperator.rawMachineIds.join(' · '),
+      sideLabel: tapModalOperator.deviceBadges.join(' / ') || 'LH + RH Combined',
+      sideShort: 'L/R',
+      taps: enrichedAll,
       hourGroups,
-      avgGap,
-      totalSpindleBreaks: modalTotalBreaks,
-      avgEm: modalAvgEm,
+      avgGap: tapModalOperator.avgGap,
+      totalSpindleBreaks: tapModalOperator.brkL + tapModalOperator.brkR,
+      avgEm: avgEmBoth,
       startTime,
       endTime
     };
-  }, [tapModalTarget, getOperatorSideTelemetry, resolveTapStationNode, shiftName]);
+  }, [tapModalOperator, breakTelemetry, resolveTapStationNode, shiftName]);
 
-  // Load Production Report Dialog
-  const openProductionReportDialog = async () => {
-    setReportDate(selectedDate);
-    setReportShiftId(shiftId);
-    setReportMachineId(machineId);
-    setReportEmployeeId(employeeId);
-    setProductionReportOpen(true);
-    loadDialogProductionRows(selectedDate, shiftId, machineId, employeeId);
-  };
-
+  // Production Dialog Handlers
   const loadDialogProductionRows = async (d: string, sId: string, mId: string, eId: string) => {
     setReportLoading(true);
     try {
@@ -1045,539 +1513,984 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     }
   };
 
+  const openProductionReportDialog = () => {
+    setReportDate(selectedDate);
+    setReportShiftId(shiftId);
+    setReportMachineId(machineId);
+    setReportEmployeeId(employeeId);
+    setProductionReportOpen(true);
+    loadDialogProductionRows(selectedDate, shiftId, machineId, employeeId);
+  };
+
+  const handleExportExcel = () => {
+    const wb = XLSX.utils.book_new();
+    const opSheetRows = filteredOperators.map(op => ({
+      Operator: op.displayName,
+      'Employee ID': op.employeeId,
+      Frames: op.frames.join(', '),
+      Devices: op.deviceBadges.join(', '),
+      'Total Rounds': op.totalRounds,
+      'LH Rounds': op.lhRounds,
+      'RH Rounds': op.rhRounds,
+      'Avg Gap (min)': op.avgGap,
+      'LH EM (min)': op.emL,
+      'RH EM (min)': op.emR,
+      'LH Breaks': op.brkL,
+      'RH Breaks': op.brkR,
+      'Production (kg)': op.productionKg,
+      Score: op.score,
+      'Last Tap': op.lastTapStr,
+      Status: op.isIdleWarning ? 'Idle Warning' : 'Active'
+    }));
+    const ws1 = XLSX.utils.json_to_sheet(opSheetRows);
+    XLSX.utils.book_append_sheet(wb, ws1, 'Operators');
+
+    const hrSheetRows = hourlyMatrix.map(h => ({
+      Hour: h.code,
+      Window: h.range,
+      Rounds: h.rounds ?? '',
+      'LH EM (min)': h.emL ?? '',
+      'RH EM (min)': h.emR ?? '',
+      'LH Breaks': h.brkL ?? '',
+      'RH Breaks': h.brkR ?? '',
+      'Production (kg)': h.prod ?? ''
+    }));
+    const ws2 = XLSX.utils.json_to_sheet(hrSheetRows);
+    XLSX.utils.book_append_sheet(wb, ws2, 'Hour By Hour');
+
+    XLSX.writeFile(wb, `Employee_Dashboard_${selectedDate}_Shift${shiftTimeline.activeShiftNum}.xlsx`);
+  };
+
+  const elH = Math.floor(shiftTimeline.elapsedMinutes / 60);
+  const elM = shiftTimeline.elapsedMinutes % 60;
+  const remH = Math.floor(shiftTimeline.remainingMinutes / 60);
+  const remM = shiftTimeline.remainingMinutes % 60;
+  const elapsedPct = Math.min(100, (shiftTimeline.elapsedMinutes / shiftTimeline.totalMinutes) * 100);
+  const syncedDisplay = overview?.dataTime
+    ? String(overview.dataTime).slice(-8)
+    : formatIstTime(lastSyncedAt, true);
+
+  // Gauge SVG math
+  const ringCircumference = 2 * Math.PI * 30;
+  const ringOffset = ringCircumference * (1 - Math.min(100, Math.max(0, shiftSummary.scoreParts.total)) / 100);
+  const gapDiff = Number((shiftSummary.avgGap - effectiveTargets.targetGapMin).toFixed(1));
+  const maxGapScale = Math.max(20, effectiveTargets.targetGapMin * 2);
+
   return (
-    <div className="content emp-dash w-full">
-      {/* Top Bar / Executive Control Header */}
-      <header className="topbar">
-        <div className="topbar-brand">
-          <div className="brand-eyebrow">
-            <span className="live-pulse-dot" />
-            <span className="eyebrow-text">
-              {selectedDate === todayStr ? 'RFID REAL-TIME TELEMETRY' : `HISTORICAL VIEW · ${selectedDate}`}
-            </span>
-            <span className="eyebrow-divider">/</span>
-            <span className="eyebrow-sub">
-              {overview?.dataTime ? `SYNCED ${overview.dataTime}` : 'WORKFORCE INTELLIGENCE'}
-            </span>
+    <div className="w-full min-w-0 space-y-4 text-slate-900 pb-6">
+      {/* 1. HEADER + SHIFT PROGRESS + FILTERS */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-extrabold uppercase tracking-wider text-blue-700">
+              IOT DASHBOARD · EMPLOYEE DASHBOARD
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5 mt-1">
+              <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900">
+                Current shift: {shiftTimeline.headingLabel}
+              </h1>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                  shiftTimeline.isLiveShift
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                }`}
+              >
+                {shiftTimeline.isLiveShift && <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />}
+                {shiftTimeline.isLiveShift ? 'Live' : 'Shift Closed'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 font-medium mt-1">
+              {shiftTimeline.isLiveShift ? 'Live' : 'Historical'} · {shiftSummary.opCount} operator
+              {shiftSummary.opCount === 1 ? '' : 's'} on duty · synced {syncedDisplay} · every number below is
+              calculated once and reused on every screen
+            </p>
           </div>
-          <h1 className="title">Employee Productivity Dashboard</h1>
-          <p className="subtitle">
-            Operator activity monitoring, RFID card tap rounds, interval gaps &amp; shift performance targets
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2 no-print shrink-0">
+            <button
+              type="button"
+              onClick={() => refresh(true)}
+              disabled={loading}
+              className="px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 cursor-pointer flex items-center gap-1.5"
+              title="Refresh live telemetry"
+            >
+              <span className={loading ? 'animate-spin inline-block' : ''}>↻</span>
+              <span>{loading ? 'Syncing' : 'Refresh'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDraftTargets(effectiveTargets);
+                setConfigOpen(true);
+              }}
+              className="px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              Shift Targets
+            </button>
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer"
+            >
+              Export Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 cursor-pointer shadow-xs"
+            >
+              Export PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsTvMode(prev => !prev)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                isTvMode
+                  ? 'bg-emerald-600 text-white border-emerald-700'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              {isTvMode ? 'Exit TV mode' : 'TV mode'}
+            </button>
+          </div>
         </div>
 
-        {/* Filter Toolbar */}
-        <div className="filters-card">
-          <div className="field">
-            <label>
-              <span className="field-icon">👤</span>
-              <span>Operator</span>
-            </label>
-            <div className="select-wrapper">
-              <select
-                value={employeeId}
-                onChange={(e) => setEmployeeId(e.target.value)}
-                id="emp-filter-select"
-              >
-                <option value="">All active operators</option>
-                {employees.map(e => (
-                  <option key={e.employeeId} value={e.employeeId}>
-                    {employeeLabel(e.employeeId, e.employeeName)}
-                  </option>
-                ))}
-              </select>
-            </div>
+        {/* Shift Elapsed Bar */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span className="num-tabular text-slate-800 font-bold">
+              {elH} h {String(elM).padStart(2, '0')} m of 8 h
+            </span>
+            <span className="num-tabular">
+              {shiftTimeline.remainingMinutes > 0
+                ? `${remH} h ${String(remM).padStart(2, '0')} m left`
+                : 'Shift complete'}
+            </span>
           </div>
-
-          <div className="field">
-            <label>
-              <span className="field-icon">🖥️</span>
-              <span>Machine</span>
-            </label>
-            <div className="select-wrapper">
-              <select
-                value={machineId}
-                onChange={(e) => setMachineId(e.target.value)}
-                id="emp-machine-select"
-              >
-                <option value="">All machines</option>
-                {machineOptions.map(m => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="field">
-            <label>
-              <span className="field-icon">⏱️</span>
-              <span>Shift</span>
-            </label>
-            <div className="select-wrapper">
-              <select
-                value={shiftName}
-                onChange={(e) => setShiftName(e.target.value)}
-                id="emp-shift-select"
-              >
-                <option value="">All shifts</option>
-                {shifts.map(shift => {
-                  const sName = shift.name || shift.shiftName || 'Shift';
-                  return (
-                    <option key={shift.shiftId || sName} value={sName}>
-                      {sName} {shift.startTime && shift.endTime ? `(${shift.startTime} - ${shift.endTime})` : ''}
-                    </option>
-                  );
-                })}
-                {shifts.length === 0 && (
-                  <>
-                    <option value="Shift 1">Shift 1 (06:00 - 14:00)</option>
-                    <option value="Shift 2">Shift 2 (14:01 - 22:00)</option>
-                    <option value="Shift 3">Shift 3 (22:01 - 06:00)</option>
-                  </>
-                )}
-              </select>
-            </div>
-          </div>
-
-          <div className="field">
-            <label>
-              <span className="field-icon">📅</span>
-              <span>Date</span>
-            </label>
-            <input
-              type="date"
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="date-input"
-              id="emp-date-input"
+          <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-blue-600 transition-all duration-500"
+              style={{ width: `${elapsedPct}%` }}
             />
           </div>
-
-          <button
-            className="btn btn-primary"
-            onClick={() => refresh(true)}
-            disabled={loading}
-            id="emp-refresh-btn"
-          >
-            <span className={`btn-icon ${loading ? 'spin' : ''}`}>↻</span>
-            <span>Refresh</span>
-          </button>
         </div>
-      </header>
 
-      {/* KPI Summary Cards - Redesigned Executive Grid */}
-      <section className="kpi-grid">
-        {/* KPI 1: Total Rounds */}
-        <div className="card kpi-card kpi-emerald">
-          <div className="kpi-top">
-            <div className="kpi-header-text">
-              <span className="kpi-caption">CYCLE COMPLETION</span>
-              <h3 className="kpi-title">Total Rounds</h3>
+        {/* Compact Filter Bar (hidden in TV Mode) */}
+        {!isTvMode && (
+          <>
+            <div className="flex items-center justify-between sm:hidden pt-1 no-print">
+              <span className="text-xs font-bold text-slate-600">Shift Filters</span>
+              <button
+                type="button"
+                onClick={() => setMobileFiltersOpen(prev => !prev)}
+                className="text-xs font-bold text-blue-700 px-2.5 py-1 rounded-lg border border-slate-200"
+              >
+                {mobileFiltersOpen ? 'Hide' : 'Show'} Filters
+              </button>
             </div>
-            <div className="kpi-badge-icon">
-              <span>↻</span>
+            <div
+              className={`${
+                mobileFiltersOpen ? 'grid' : 'hidden sm:grid'
+              } grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1 no-print`}
+            >
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-500">
+                Date
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={e => setSelectedDate(e.target.value)}
+                  id="emp-date-input"
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 text-xs font-bold outline-none focus:bg-white focus:border-blue-500"
+                />
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-500">
+                Shift
+                <select
+                  value={shiftName}
+                  onChange={e => setShiftName(e.target.value)}
+                  id="emp-shift-select"
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 text-xs font-bold outline-none focus:bg-white focus:border-blue-500 cursor-pointer"
+                >
+                  <option value="">All / Auto ({shiftTimeline.isLiveShift ? `Shift ${shiftTimeline.activeShiftNum} · live` : `Shift ${shiftTimeline.activeShiftNum}`})</option>
+                  {shifts.map(s => {
+                    const sName = s.name || s.shiftName || 'Shift';
+                    return (
+                      <option key={s.shiftId || sName} value={sName}>
+                        {sName} {s.startTime && s.endTime ? `(${s.startTime} – ${s.endTime})` : ''}
+                      </option>
+                    );
+                  })}
+                  {shifts.length === 0 && (
+                    <>
+                      <option value="Shift 1">Shift 1 (06:00 – 14:00)</option>
+                      <option value="Shift 2">Shift 2 (14:00 – 22:00)</option>
+                      <option value="Shift 3">Shift 3 (22:00 – 06:00)</option>
+                    </>
+                  )}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-500">
+                Operator
+                <select
+                  value={employeeId}
+                  onChange={e => setEmployeeId(e.target.value)}
+                  id="emp-filter-select"
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 text-xs font-bold outline-none focus:bg-white focus:border-blue-500 cursor-pointer"
+                >
+                  <option value="">All operators ({consolidatedOperators.length})</option>
+                  {consolidatedOperators.map(op => (
+                    <option key={op.employeeId} value={op.employeeId}>
+                      {op.displayName} ({op.employeeId})
+                    </option>
+                  ))}
+                  {employees
+                    .filter(e => !consolidatedOperators.some(op => op.employeeId === e.employeeId))
+                    .map(e => (
+                      <option key={e.employeeId} value={e.employeeId}>
+                        {employeeLabel(e.employeeId, e.employeeName)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs font-bold text-slate-500">
+                Machine
+                <select
+                  value={machineId}
+                  onChange={e => setMachineId(e.target.value)}
+                  id="emp-machine-select"
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 text-xs font-bold outline-none focus:bg-white focus:border-blue-500 cursor-pointer"
+                >
+                  <option value="">All machines</option>
+                  {machineOptions.map(m => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
+          </>
+        )}
+      </section>
+
+      {/* 2. TOP KPI SUMMARY ROW (4 CARDS) */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        {/* KPI 1: Rounds This Shift */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-3 border-t-4 border-t-blue-600">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            ROUNDS · THIS SHIFT
           </div>
-          <div className="kpi-main">
-            <div className="kpi-figure num-tabular">
-              <strong>{totalRounds.toLocaleString()}</strong>
-              <span className="unit">Rounds</span>
-            </div>
-            <div className="kpi-indicator positive">
-              <span className="dot-indicator" />
-              <span>{employeeMetrics.length} Active {employeeMetrics.length === 1 ? 'Operator' : 'Operators'}</span>
-            </div>
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-3xl font-black text-slate-900 num-tabular">
+              {shiftSummary.totalRounds.toLocaleString()}
+            </span>
+            <span className="text-xs font-medium text-slate-500 num-tabular">
+              of {shiftSummary.expectedTotal} expected by now
+            </span>
           </div>
-          <div className="kpi-meta-row">
-            <span>Avg / Operator</span>
-            <strong className="num-tabular text-slate-900">
-              {employeeMetrics.length ? (totalRounds / employeeMetrics.length).toFixed(1) : '0.0'} rounds
-            </strong>
+          <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-blue-600 transition-all duration-300"
+              style={{ width: `${Math.min(100, shiftSummary.pacePct)}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`px-2 py-0.5 rounded-full font-bold border num-tabular ${
+                shiftSummary.pacePct >= 90
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-700 border-amber-200'
+              }`}
+            >
+              {shiftSummary.pacePct}% of pace
+            </span>
+            <span className="text-slate-500 font-medium num-tabular">
+              {shiftSummary.avgPerOp} per operator · {shiftSummary.lhRounds} LH · {shiftSummary.rhRounds} RH
+            </span>
           </div>
         </div>
 
         {/* KPI 2: Avg Round Gap */}
-        <div className="card kpi-card kpi-amber">
-          <div className="kpi-top">
-            <div className="kpi-header-text">
-              <span className="kpi-caption">PACING &amp; IDLE TIME</span>
-              <h3 className="kpi-title">Avg Round Gap</h3>
-            </div>
-            <div className="kpi-badge-icon">
-              <span>⏱️</span>
-            </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-3 border-t-4 border-t-amber-500">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            AVG ROUND GAP
           </div>
-          <div className="kpi-main">
-            <div className="kpi-figure num-tabular">
-              <strong>{avgGap.toFixed(1)}</strong>
-              <span className="unit">Mins</span>
-            </div>
-            <div className={`kpi-indicator ${avgGap <= 5 ? 'positive' : 'warning'}`}>
-              <span className="dot-indicator" />
-              <span>{avgGap <= 5 ? 'Optimal pacing (≤ 5m)' : 'Extended pacing (> 5m)'}</span>
-            </div>
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-3xl font-black text-slate-900 num-tabular">
+              {shiftSummary.avgGap.toFixed(1)}
+            </span>
+            <span className="text-xs font-medium text-slate-500">min between taps</span>
           </div>
-          <div className="kpi-meta-row">
-            <span>Within Target (≤ 5m)</span>
-            <strong className="num-tabular text-slate-900">
-              {optimalGapsCount} / {employeeMetrics.length} Ops
-            </strong>
+          <div className="relative w-full h-2 rounded-full bg-slate-100 overflow-visible">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                gapDiff <= 0 ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+              style={{ width: `${Math.min(100, (shiftSummary.avgGap / maxGapScale) * 100)}%` }}
+            />
+            <div
+              className="absolute -top-1 w-0.5 h-4 bg-slate-800"
+              style={{ left: `${Math.min(98, (effectiveTargets.targetGapMin / maxGapScale) * 100)}%` }}
+              title={`Target ≤ ${effectiveTargets.targetGapMin} min`}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`px-2 py-0.5 rounded-full font-bold border num-tabular ${
+                gapDiff <= 0
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-700 border-amber-200'
+              }`}
+            >
+              {gapDiff > 0
+                ? `${gapDiff.toFixed(1)} min slower than target`
+                : `${Math.abs(gapDiff).toFixed(1)} min faster than target`}
+            </span>
+            <span className="text-slate-500 font-medium num-tabular">
+              Target ≤ {effectiveTargets.targetGapMin} min · {shiftSummary.withinGapCount} of {shiftSummary.opCount} within
+            </span>
           </div>
         </div>
 
         {/* KPI 3: Performance Score */}
-        <div className="card kpi-card kpi-purple">
-          <div className="kpi-top">
-            <div className="kpi-header-text">
-              <span className="kpi-caption">WORKFORCE EFFICIENCY</span>
-              <h3 className="kpi-title">Performance Score</h3>
-            </div>
-            <div className="kpi-badge-icon">
-              <span>📊</span>
-            </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-2.5 border-t-4 border-t-emerald-600">
+          <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            PERFORMANCE SCORE
           </div>
-          <div className="kpi-main">
-            <div className="flex items-baseline justify-between gap-2">
-              <div className="kpi-figure num-tabular">
-                <strong>{avgPerformance}%</strong>
-              </div>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold ${
-                  avgPerformance >= 75
-                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    : 'bg-amber-50 text-amber-700 border border-amber-200'
-                }`}
-              >
-                {avgPerformance >= 75 ? 'On Target' : 'Needs Focus'}
-              </span>
-            </div>
-            <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden mt-2">
-              <div
-                className={`h-full rounded-full transition-all ${
-                  avgPerformance >= 75 ? 'bg-emerald-500' : avgPerformance >= 40 ? 'bg-amber-500' : 'bg-rose-500'
-                }`}
-                style={{ width: `${Math.min(100, Math.max(0, avgPerformance))}%` }}
+          <div className="flex items-center gap-4">
+            <svg viewBox="0 0 76 76" className="w-16 h-16 shrink-0">
+              <circle cx="38" cy="38" r="30" fill="none" stroke="#f1f5f9" strokeWidth="7" />
+              <circle
+                cx="38"
+                cy="38"
+                r="30"
+                fill="none"
+                stroke={shiftSummary.scoreParts.total >= effectiveTargets.goalScore ? '#10b981' : '#f59e0b'}
+                strokeWidth="7"
+                strokeLinecap="round"
+                strokeDasharray={ringCircumference.toFixed(2)}
+                strokeDashoffset={ringOffset.toFixed(2)}
+                transform="rotate(-90 38 38)"
               />
+              <text x="38" y="44" textAnchor="middle" fill="#0f172a" fontSize="19" fontWeight="900">
+                {shiftSummary.scoreParts.total}
+              </text>
+            </svg>
+            <div className="flex-1 space-y-1.5 min-w-0 text-xs">
+              <div>
+                <div className="flex justify-between text-slate-500 font-medium">
+                  <span>Rounds</span>
+                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.roundsPart}</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
+                  <div className="h-full bg-blue-600 rounded-full" style={{ width: `${shiftSummary.scoreParts.roundsPart}%` }} />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-500 font-medium">
+                  <span>Round gap</span>
+                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.gapPart}</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
+                  <div className="h-full bg-amber-500 rounded-full" style={{ width: `${shiftSummary.scoreParts.gapPart}%` }} />
+                </div>
+              </div>
+              <div>
+                <div className="flex justify-between text-slate-500 font-medium">
+                  <span>EM speed</span>
+                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.emPart}</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
+                  <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${shiftSummary.scoreParts.emPart}%` }} />
+                </div>
+              </div>
             </div>
           </div>
-          <div className="kpi-meta-row">
-            <span>Shift Baseline Target</span>
-            <strong className="num-tabular text-slate-900">75%</strong>
+          <div>
+            <span
+              className={`inline-block px-2 py-0.5 rounded-full text-xs font-bold border num-tabular ${
+                shiftSummary.scoreParts.total >= effectiveTargets.goalScore
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-700 border-amber-200'
+              }`}
+            >
+              {shiftSummary.scoreParts.total >= effectiveTargets.goalScore ? 'On target' : 'Needs focus'} · goal{' '}
+              {effectiveTargets.goalScore}
+            </span>
           </div>
         </div>
 
-        {/* KPI 4: Shift Production Output (Live Machine Telemetry) */}
+        {/* KPI 4: Production This Shift (clickable -> opens Machine Production Report Modal) */}
         <button
           type="button"
-          className="card kpi-card kpi-rose kpi-action-card text-left cursor-pointer"
           onClick={openProductionReportDialog}
-          aria-haspopup="dialog"
           id="view-production-report-btn"
+          className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-3 border-t-4 border-t-violet-600 text-left hover:border-violet-400 transition-colors cursor-pointer"
         >
-          <div className="kpi-top">
-            <div className="kpi-header-text">
-              <span className="kpi-caption">SHIFT OUTPUT</span>
-              <h3 className="kpi-title">Production Yield</h3>
-            </div>
-            <div className="kpi-badge-icon">
-              <span>🏭</span>
-            </div>
-          </div>
-          <div className="kpi-main">
-            <div className="flex items-baseline justify-between gap-2">
-              <div className="kpi-figure num-tabular">
-                <strong>{totalLiveProduction.toLocaleString()}</strong>
-                <span className="unit">kg</span>
-              </div>
-              {totalAssignedTarget > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200 num-tabular">
-                  {avgAssignedYield}% Yield
-                </span>
-              )}
-            </div>
-            <div className="kpi-indicator positive">
-              <span className="dot-indicator" />
-              <span className="truncate">
-                {assignedMachinesLabel
-                  ? `Live · ${assignedMachinesLabel}`
-                  : `${productionRows.length} hourly entries`}
-              </span>
-            </div>
-          </div>
-          <div className="kpi-meta-row action-meta-row">
-            <span>
-              {totalAssignedTarget > 0 ? `Target: ${totalAssignedTarget} kg` : 'Detailed Hourly View'}
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              PRODUCTION · THIS SHIFT
             </span>
-            <span className="action-text">Open Report →</span>
+            <span className="text-xs font-bold text-violet-700">Details →</span>
+          </div>
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-3xl font-black text-slate-900 num-tabular">
+              {shiftSummary.prodKg.toLocaleString()}
+            </span>
+            <span className="text-xs font-medium text-slate-500 num-tabular">
+              kg of {shiftSummary.prodTargetKg.toLocaleString()} target
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-violet-600 transition-all duration-300"
+              style={{ width: `${Math.min(100, shiftSummary.prodPct)}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className={`px-2 py-0.5 rounded-full font-bold border num-tabular ${
+                shiftSummary.prodPct >= 85
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-700 border-amber-200'
+              }`}
+            >
+              {shiftSummary.prodPct}% · {shiftSummary.prodPct >= 85 ? 'on track' : 'behind pace'}
+            </span>
+            <span className="text-slate-500 font-medium num-tabular">
+              {shiftSummary.runningCount} running · {shiftSummary.doffingCount} doffing · {shiftSummary.stoppedCount}{' '}
+              stopped
+            </span>
           </div>
         </button>
       </section>
 
-      {/* Employee Performance Table Section */}
-      <section className="card table-panel">
-        <div className="panel-header">
-          <div>
-            <span className="panel-eyebrow">WORKFORCE ROUND &amp; SIDE TELEMETRY BREAKDOWN</span>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h3 className="panel-title">Employee Duty &amp; Round Activity</h3>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-blue-50 text-blue-700 border border-blue-200 num-tabular">
-                {filteredMetrics.length} {filteredMetrics.length === 1 ? 'Record' : 'Records'}
-              </span>
+      {/* 3. MIDDLE TWO-COLUMN SECTION: OPERATORS ON DUTY + RIGHT ALERTS/FORMULA */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        {/* LEFT PANEL: ONE ROW PER OPERATOR */}
+        <div className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl shadow-2xs overflow-hidden min-w-0">
+          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                OPERATORS ON DUTY
+              </div>
+              <div className="flex flex-wrap items-baseline gap-2 mt-0.5">
+                <h2 className="text-base sm:text-lg font-extrabold text-slate-900">One row per operator</h2>
+                <span className="text-xs text-slate-500">
+                  · LH and RH combined, production per operator&apos;s frames
+                </span>
+              </div>
             </div>
-            <p className="panel-subtitle">
-              RFID activity logs, card tap frequency, side-wise hourly spindle breaks, EM &amp; shift performance score
-            </p>
+
+            {!isTvMode && (
+              <div className="flex items-center gap-2 no-print">
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Search operator or RF..."
+                  id="employee-search-box"
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 outline-none focus:bg-white focus:border-blue-500 w-44"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="text-xs font-bold text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="panel-tools">
-            {/* Quick Search */}
-            <div className="search-input-wrapper">
-              <span className="search-icon">🔍</span>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter by operator name, ID or machine..."
-                className="table-search-input"
-                id="employee-search-box"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  className="clear-search-btn"
-                  onClick={() => setSearchQuery('')}
-                  title="Clear"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
+          <div className="w-full overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[780px]">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-2.5 px-3">Operator</th>
+                  <th className="py-2.5 px-3">Devices</th>
+                  <th className="py-2.5 px-3">Rounds</th>
+                  <th className="py-2.5 px-3">Avg Gap</th>
+                  <th className="py-2.5 px-3">EM (L · R)</th>
+                  <th className="py-2.5 px-3">Breaks (L · R)</th>
+                  <th className="py-2.5 px-3">Production</th>
+                  <th className="py-2.5 px-3">Score</th>
+                  <th className="py-2.5 px-3">Last Tap</th>
+                  <th className="py-2.5 px-3 text-right no-print"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {filteredOperators.map(op => {
+                  const gapTone =
+                    op.avgGap <= effectiveTargets.targetGapMin
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : op.avgGap <= effectiveTargets.targetGapMin + 2.5
+                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                      : 'bg-rose-50 text-rose-700 border-rose-200';
+                  const scoreTone =
+                    op.score >= 80
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : op.score >= effectiveTargets.goalScore
+                      ? 'bg-amber-50 text-amber-700 border-amber-200'
+                      : 'bg-rose-50 text-rose-700 border-rose-200';
 
-            <div className="table-legend">
-              <span className="legend-badge normal"><span className="dot" /> Optimal Gap (≤5m)</span>
-              <span className="legend-badge warn"><span className="dot" /> Idle Warning (&gt;5m)</span>
-            </div>
+                  return (
+                    <tr key={op.employeeId} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-3 px-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-full bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center font-extrabold text-xs shrink-0">
+                            {op.initials}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-900 whitespace-nowrap">{op.displayName}</div>
+                            <div className="text-xs text-slate-500 num-tabular">
+                              ({op.employeeId}){op.frames.length ? ` · ${op.frames.join(' · ')}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3">
+                        <div className="flex flex-col gap-1 items-start">
+                          {op.deviceBadges.length > 0 ? (
+                            op.deviceBadges.map(badge => (
+                              <span
+                                key={badge}
+                                className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold whitespace-nowrap"
+                              >
+                                {badge}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular">
+                        <div className="text-sm font-black text-slate-900">{op.totalRounds}</div>
+                        <div className="text-xs text-slate-500">
+                          {op.lhRounds} LH · {op.rhRounds} RH
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular">
+                        <span className={`inline-block px-2.5 py-0.5 rounded-full border font-bold whitespace-nowrap ${gapTone}`}>
+                          {op.avgGap.toFixed(1)} min
+                        </span>
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular whitespace-nowrap font-bold text-slate-800">
+                        {op.emL.toFixed(1)} L · {op.emR.toFixed(1)} R min
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular whitespace-nowrap font-bold text-slate-800">
+                        {op.brkL} L · {op.brkR} R
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular font-extrabold text-slate-900 whitespace-nowrap">
+                        {op.productionKg.toLocaleString()} kg
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular">
+                        <span className={`inline-flex items-center justify-center px-2.5 py-0.5 rounded-full border font-black ${scoreTone}`}>
+                          {op.score}
+                        </span>
+                      </td>
+
+                      <td className="py-3 px-3 num-tabular">
+                        <div className="font-bold text-slate-900">{op.lastTapStr}</div>
+                        <span
+                          className={`inline-block mt-0.5 px-2 py-0.5 rounded-full border text-xs font-bold ${
+                            op.isIdleWarning
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          }`}
+                        >
+                          {op.isIdleWarning ? 'Idle warning' : 'Active'}
+                        </span>
+                      </td>
+
+                      <td className="py-3 px-3 text-right no-print">
+                        <button
+                          type="button"
+                          onClick={() => openTapDetailsModal(op)}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 whitespace-nowrap cursor-pointer"
+                        >
+                          View taps
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+
+                {!filteredOperators.length && (
+                  <tr>
+                    <td colSpan={10} className="py-10 text-center text-xs font-bold text-slate-400">
+                      No operator duty records found for the selected shift/filters.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+              {filteredOperators.length > 0 && (
+                <tfoot className="border-t-2 border-slate-200 bg-slate-50 text-xs font-extrabold text-slate-900">
+                  <tr>
+                    <td className="py-3 px-3" colSpan={2}>
+                      Shift total
+                    </td>
+                    <td className="py-3 px-3 num-tabular">{shiftSummary.totalRounds}</td>
+                    <td className="py-3 px-3 num-tabular">{shiftSummary.avgGap.toFixed(1)} min</td>
+                    <td className="py-3 px-3 num-tabular">
+                      {shiftSummary.avgEmL.toFixed(2)} · {shiftSummary.avgEmR.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-3 num-tabular">
+                      {shiftSummary.brkL} · {shiftSummary.brkR}
+                    </td>
+                    <td className="py-3 px-3 num-tabular">{shiftSummary.prodKg.toLocaleString()} kg</td>
+                    <td className="py-3 px-3 num-tabular">
+                      <span
+                        className={`inline-flex px-2.5 py-0.5 rounded-full border font-black ${
+                          shiftSummary.scoreParts.total >= 80
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-amber-50 text-amber-700 border-amber-200'
+                        }`}
+                      >
+                        {shiftSummary.scoreParts.total}
+                      </span>
+                    </td>
+                    <td colSpan={2}></td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
           </div>
         </div>
 
-        <div className="table-container">
-          <table className="refined-table">
+        {/* RIGHT PANEL: NEEDS ATTENTION + HOW SCORE IS MADE */}
+        <div className="lg:col-span-4 space-y-4 min-w-0">
+          {/* Needs Attention */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-rose-600">
+                NEEDS ATTENTION · {attentionAlerts.length}
+              </span>
+              <span className="text-xs font-semibold text-slate-400">Live rules</span>
+            </div>
+
+            <div className="space-y-2.5">
+              {attentionAlerts.map((al, i) => (
+                <div
+                  key={i}
+                  className={`p-3 rounded-xl border text-xs space-y-0.5 ${
+                    al.tone === 'error'
+                      ? 'bg-rose-50/70 border-rose-200 text-rose-900'
+                      : 'bg-amber-50/70 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  <div className="font-bold">{al.title}</div>
+                  <div className="text-slate-600 font-medium">{al.detail}</div>
+                </div>
+              ))}
+              {attentionAlerts.length === 0 && (
+                <div className="p-3 rounded-xl border bg-emerald-50/70 border-emerald-200 text-emerald-800 text-xs font-bold">
+                  All operators and assigned frames are within target thresholds.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* How the Score Is Made */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-2xs space-y-2.5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              HOW THE SCORE IS MADE
+            </div>
+            <p className="text-sm font-extrabold text-slate-900">
+              Score = 40% Rounds + 30% Round gap + 30% EM speed
+            </p>
+            <ul className="text-xs text-slate-600 space-y-1.5 font-medium leading-relaxed">
+              <li>
+                Rounds = done ÷ expected by now ({effectiveTargets.roundsPerHr}/hr/operator)
+              </li>
+              <li>Round gap = target {effectiveTargets.targetGapMin} min ÷ actual</li>
+              <li>EM speed = target {effectiveTargets.targetEmMin.toFixed(1)} min ÷ actual</li>
+              <li>Each part is capped at 100. Targets are set in Shift Targets.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* 4. BOTTOM PANEL: HOUR BY HOUR SHIFT MATRIX (H1..H8) */}
+      <section className="bg-white border border-slate-200 rounded-2xl shadow-2xs overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-400">HOUR BY HOUR</div>
+            <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+              Taps, end-mending and breaks across the shift
+            </h2>
+          </div>
+          <div className="text-xs font-medium text-slate-500">
+            {shiftTimeline.liveHourIndex >= 0
+              ? `LH = left side · RH = right side · H${shiftTimeline.liveHourIndex + 1} updates live`
+              : 'LH = left side · RH = right side · All 8 shift hours'}
+          </div>
+        </div>
+
+        <div className="w-full overflow-x-auto">
+          <table className="w-full text-left border-collapse min-w-[820px]">
             <thead>
-              <tr>
-                <th>Operator</th>
-                <th>Machine &amp; Side Telemetry</th>
-                <th>Rounds</th>
-                <th>Avg Gap</th>
-                <th>Target Perf.</th>
-                <th>Hourly Taps &amp; Side Breaks</th>
-                <th className="text-right">Actions</th>
+              <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-bold text-slate-500">
+                <th className="py-2.5 px-4 uppercase tracking-wider">Hour</th>
+                {hourlyMatrix.map(h => (
+                  <th
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center ${h.isLiveHour ? 'text-blue-700 font-extrabold' : ''}`}
+                  >
+                    <div>{h.code}</div>
+                    <div className="text-xs font-normal num-tabular">
+                      {h.range}
+                      {h.isLiveHour ? ' · live' : h.isPending ? ' · pending' : ''}
+                    </div>
+                  </th>
+                ))}
+                <th className="py-2.5 px-4 text-right uppercase tracking-wider">Shift</th>
               </tr>
             </thead>
-            <tbody>
-              {filteredMetrics.map((m, mIdx) => {
-                const rounds = m.roundsCompleted ?? m.rounds ?? 0;
-                const gapVal = m.avgGapMinutes ?? 0;
-                const perfVal = m.performancePercent ?? 0;
-                const perfClass = perfVal >= 80 ? 'high' : perfVal >= 50 ? 'medium' : 'low';
-                const perfTextClass = perfVal >= 80 ? 'high-text' : perfVal < 50 ? 'low-text' : '';
-                const sideTel = getOperatorSideTelemetry(m);
-                const { info } = sideTel;
-                const rowHourStarts = (m.hourly || [])
-                  .map(h => Date.parse(h.hour))
-                  .filter(ms => !isNaN(ms))
-                  .map(ms => getIstHourStartMs(ms))
-                  .sort((a, b) => a - b);
-                const rowOrdinalMap = resolveHourOrdinals(rowHourStarts, shiftName, m.shift);
-
-                return (
-                  <tr key={`${m.employeeId}-${m.machineId}-${m.shift || mIdx}`}>
-                    <td>
-                      <div className="emp-profile">
-                        <div className="avatar">{employeeInitials(m.employeeId, m.employeeName)}</div>
-                        <div className="emp-names min-w-0">
-                          <strong className="emp-name whitespace-nowrap">
-                            {employeeDisplayName(m.employeeId, m.employeeName)}
-                          </strong>
-                          <span className="emp-id-badge num-tabular whitespace-nowrap">Badge #{m.employeeId}</span>
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="flex flex-col gap-1.5 min-w-[205px]">
-                        <div className="flex items-center gap-1.5 flex-nowrap whitespace-nowrap">
-                          <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-900 font-extrabold text-xs num-tabular">
-                            {info.frameNo || m.machineId}
-                          </span>
-                          {info.rfNo && (
-                            <span
-                              className="px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 border border-teal-200 font-extrabold text-xs num-tabular"
-                              title={`Live IoT Telemetry Device: ${info.rfNo}`}
-                            >
-                              {info.rfNo}
-                            </span>
-                          )}
-                          {info.side && (
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold border ${
-                                info.side === 'LH'
-                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
-                                  : 'bg-violet-50 text-violet-700 border-violet-200'
-                              }`}
-                            >
-                              {info.side} Side
-                            </span>
-                          )}
-                          <span
-                            className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[11px] font-bold border border-slate-200"
-                            title={`Station Node: ${m.machineId}`}
-                          >
-                            {m.machineId}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-xs whitespace-nowrap">
-                          <span
-                            className="inline-block w-2 h-2 rounded-full shrink-0"
-                            style={{
-                              background:
-                                info.runStatus === 'RUN'
-                                  ? '#10B981'
-                                  : info.runStatus === 'DOFF'
-                                  ? '#f59e0b'
-                                  : '#ef4444'
-                            }}
-                          />
-                          <span className="font-extrabold text-slate-900 num-tabular">
-                            {info.liveProduction > 0 ? `${info.liveProduction} kg` : info.runStatus}
-                          </span>
-                          {info.count && <span className="text-slate-500 font-semibold">· {info.count}</span>}
-                          <span className="px-1.5 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200 text-[11px] font-bold num-tabular">
-                            {sideTel.sideShort} Brk: {sideTel.totalSideBreaks}
-                          </span>
-                          {sideTel.avgSideEm > 0 && (
-                            <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-bold num-tabular">
-                              {sideTel.side || sideTel.sideShort} EM: {sideTel.avgSideEm.toFixed(2)}m
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn-inspect-rounds num-tabular cursor-pointer whitespace-nowrap"
-                        onClick={() => openTapDetailsModal(m)}
-                        title={`Inspect all ${rounds} RFID card taps`}
-                      >
-                        <span className="round-count-num">{rounds}</span>
-                        <span className="round-count-label">Rounds</span>
-                        <span className="round-inspect-icon">👁️</span>
-                      </button>
-                    </td>
-                    <td>
-                      <span className={`gap-chip num-tabular whitespace-nowrap ${gapVal <= 5 ? 'gap-optimal' : 'gap-extended'}`}>
-                        <span className="chip-dot" />
-                        {gapVal.toFixed(1)} mins
-                      </span>
-                    </td>
-                    <td>
-                      <div
-                        className="perf-wrapper"
-                        title={m.idleMinutes ? `${m.idleMinutes} mins idle (>5m gaps)` : '100% active duty pacing'}
-                      >
-                        <div className="perf-track">
-                          <div
-                            className={`perf-bar ${perfClass}`}
-                            style={{ width: `${Math.min(100, Math.max(0, perfVal))}%` }}
-                          />
-                        </div>
-                        <span className={`perf-value num-tabular ${perfTextClass}`}>
-                          {Math.round(perfVal)}%
-                        </span>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="hourly-chips-flow">
-                        {m.hourly && m.hourly.length > 0 ? (
-                          m.hourly.map((h, i) => {
-                            const hMs = Date.parse(h.hour);
-                            const hStart = !isNaN(hMs) ? getIstHourStartMs(hMs) : 0;
-                            const ord = hStart
-                              ? rowOrdinalMap.get(hStart) || getShiftOrdinalFromHourStart(hStart, shiftName || m.shift, i + 1)
-                              : { index: i + 1, label: `${getOrdinalLabel(i + 1)} Hr`, timeRange: h.hour, shortTime: h.hour };
-                            const hStats = sideTel.getHourStats(h.hour);
-                            return (
-                              <button
-                                key={i}
-                                type="button"
-                                className="hourly-chip num-tabular cursor-pointer"
-                                onClick={() => openTapDetailsModal(m, h)}
-                                title={`${ord.label} (${ord.timeRange}): ${h.rounds} rounds · ${hStats.breaks} spindle breaks (${sideTel.sideShort}) · EM ${hStats.em.toFixed(2)}m`}
-                              >
-                                <div className="hourly-chip-top">
-                                  <span>{getOrdinalLabel(ord.index)} Hr</span>
-                                  <span>{ord.shortTime}</span>
-                                </div>
-                                <div className="hourly-chip-stats">
-                                  <span className="hourly-chip-rounds">{h.rounds}r</span>
-                                  <span className={`hourly-chip-breaks ${hStats.breaks === 0 ? 'zero' : ''}`}>
-                                    {hStats.breaks} {sideTel.side ? sideTel.side : ''} brk
-                                  </span>
-                                </div>
-                              </button>
-                            );
-                          })
-                        ) : (
-                          <span className="text-dim text-xs">No hourly logs</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="text-right">
-                      <button
-                        type="button"
-                        className="btn-view-taps cursor-pointer whitespace-nowrap"
-                        onClick={() => openTapDetailsModal(m)}
-                      >
-                        <span>Inspect Taps</span>
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-
-              {!filteredMetrics.length && (
-                <tr>
-                  <td colSpan={7} className="empty-table-cell">
-                    <div className="empty-search-state">
-                      <span className="empty-icon">👥</span>
-                      {searchQuery ? (
-                        <>
-                          <p>No operators matching search &quot;{searchQuery}&quot;.</p>
-                          <button
-                            type="button"
-                            className="btn-reset-search cursor-pointer"
-                            onClick={() => setSearchQuery('')}
-                          >
-                            Clear Search Filter
-                          </button>
-                        </>
-                      ) : (
-                        <p>No employee activity records found for the selected filters.</p>
-                      )}
-                    </div>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">Rounds (taps)</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.rounds === null ? '—' : h.rounds}
                   </td>
-                </tr>
-              )}
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.totalRounds}
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">LH end-mending (min)</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.emL === null ? '—' : h.emL > 0 ? h.emL.toFixed(1) : '0.0'}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.avgEmL.toFixed(2)} avg
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">RH end-mending (min)</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.emR === null ? '—' : h.emR > 0 ? h.emR.toFixed(1) : '0.0'}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.avgEmR.toFixed(2)} avg
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">LH spindle breaks</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.brkL === null ? '—' : h.brkL}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.brkL}
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">RH spindle breaks</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.brkR === null ? '—' : h.brkR}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.brkR}
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">Production (kg)</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular ${
+                      h.isLiveHour ? 'font-extrabold text-blue-700' : 'text-slate-700'
+                    }`}
+                  >
+                    {h.prod === null ? '—' : h.prod.toLocaleString()}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.prodKg.toLocaleString()}
+                </td>
+              </tr>
             </tbody>
           </table>
         </div>
       </section>
 
-      {/* Tap Details Breakdown Modal Popup - Segregated by Hours with Spindle Breaks & EM */}
+      {/* SHIFT TARGETS MODAL */}
+      {configOpen && (
+        <div className="modal-backdrop" onClick={() => setConfigOpen(false)}>
+          <div
+            className="modal-content bg-white rounded-2xl border border-slate-200 p-5 max-w-md w-full space-y-4"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <div className="text-xs font-extrabold uppercase tracking-wider text-blue-700">
+                  SHIFT CONFIGURATION
+                </div>
+                <h3 className="text-base font-black text-slate-900">Targets &amp; Score Thresholds</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfigOpen(false)}
+                className="btn-close cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <label className="flex flex-col gap-1 font-bold text-slate-600">
+                Rounds / hr / op
+                <input
+                  type="number"
+                  step="0.2"
+                  min="1"
+                  max="12"
+                  value={draftTargets.roundsPerHr}
+                  onChange={e => setDraftTargets(prev => ({ ...prev, roundsPerHr: parseFloat(e.target.value) || 4 }))}
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-bold"
+                />
+              </label>
+              <label className="flex flex-col gap-1 font-bold text-slate-600">
+                Target Gap (min)
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  max="30"
+                  value={draftTargets.targetGapMin}
+                  onChange={e => setDraftTargets(prev => ({ ...prev, targetGapMin: parseFloat(e.target.value) || 10 }))}
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-bold"
+                />
+              </label>
+              <label className="flex flex-col gap-1 font-bold text-slate-600">
+                Target EM (min)
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.5"
+                  max="15"
+                  value={draftTargets.targetEmMin}
+                  onChange={e => setDraftTargets(prev => ({ ...prev, targetEmMin: parseFloat(e.target.value) || 3 }))}
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-bold"
+                />
+              </label>
+              <label className="flex flex-col gap-1 font-bold text-slate-600">
+                Idle Limit (min)
+                <input
+                  type="number"
+                  step="1"
+                  min="5"
+                  max="60"
+                  value={draftTargets.idleLimitMin}
+                  onChange={e => setDraftTargets(prev => ({ ...prev, idleLimitMin: parseInt(e.target.value, 10) || 15 }))}
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-bold"
+                />
+              </label>
+              <label className="flex flex-col gap-1 font-bold text-slate-600 col-span-2">
+                Goal Performance Score
+                <input
+                  type="number"
+                  step="1"
+                  min="40"
+                  max="100"
+                  value={draftTargets.goalScore}
+                  onChange={e => setDraftTargets(prev => ({ ...prev, goalScore: parseInt(e.target.value, 10) || 75 }))}
+                  className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-900 font-bold"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftTargets(DEFAULT_SHIFT_TARGETS);
+                  setTargets(DEFAULT_SHIFT_TARGETS);
+                  try {
+                    localStorage.removeItem(TARGETS_STORAGE_KEY);
+                  } catch {}
+                  setConfigOpen(false);
+                }}
+                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTargets(draftTargets);
+                  try {
+                    localStorage.setItem(TARGETS_STORAGE_KEY, JSON.stringify(draftTargets));
+                  } catch {}
+                  setConfigOpen(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
+              >
+                Apply Targets
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VIEW TAPS MODAL (COMBINED LH + RH BREAKDOWN) */}
       {selectedTapModal && (
         <div className="modal-backdrop" onClick={closeTapModal}>
-          <div className="modal-content tap-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-content tap-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <div className="modal-eyebrow">
@@ -1588,19 +2501,12 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   {employeeDisplayName(selectedTapModal.employeeId, selectedTapModal.employeeName)}
                 </h3>
                 <p className="modal-subtitle">
-                  Monitored Machine: <strong>{selectedTapModal.machineId}</strong>
-                  {selectedTapModal.hourLabel && (
-                    <span> · Time Window: <strong>{selectedTapModal.hourLabel}</strong></span>
-                  )}
-                  {' · '}Total Taps: <strong>{selectedTapModal.taps.length}</strong>
+                  Assigned Frames: <strong>{selectedTapModal.machineId || '—'}</strong> · Devices:{' '}
+                  <strong>{selectedTapModal.sideLabel}</strong> · Total Taps:{' '}
+                  <strong>{selectedTapModal.taps.length}</strong>
                 </p>
               </div>
-              <button
-                type="button"
-                className="btn-close cursor-pointer"
-                onClick={closeTapModal}
-                title="Close"
-              >
+              <button type="button" className="btn-close cursor-pointer" onClick={closeTapModal} title="Close">
                 ✕
               </button>
             </div>
@@ -1610,19 +2516,19 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                 <div className="summary-tile">
                   <span className="tile-label">TOTAL TAPS / ROUNDS</span>
                   <strong className="tile-val num-tabular">{selectedTapModal.taps.length}</strong>
-                  <span className="tile-sub">{selectedTapModal.hourLabel ? 'Selected Hour' : 'Shift Duty Total'}</span>
+                  <span className="tile-sub">LH + RH Combined</span>
                 </div>
                 <div className="summary-tile tile-breaks">
                   <span className="tile-label">TOTAL SPINDLE BREAKS</span>
                   <strong className="tile-val num-tabular text-orange-700">{selectedTapModal.totalSpindleBreaks}</strong>
-                  <span className="tile-sub">{selectedTapModal.sideLabel}</span>
+                  <span className="tile-sub">Assigned Frames</span>
                 </div>
                 <div className="summary-tile tile-em">
-                  <span className="tile-label">{selectedTapModal.sideShort} SIDE EM</span>
+                  <span className="tile-label">AVG END MENDING</span>
                   <strong className="tile-val num-tabular text-blue-700">
                     {selectedTapModal.avgEm > 0 ? `${selectedTapModal.avgEm.toFixed(2)} min` : '0.00 min'}
                   </strong>
-                  <span className="tile-sub">{selectedTapModal.sideLabel} only</span>
+                  <span className="tile-sub">LH / RH Average</span>
                 </div>
                 <div className="summary-tile">
                   <span className="tile-label">AVG GAP DURATION</span>
@@ -1639,7 +2545,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               </div>
 
               <div className="modal-hours-scroll">
-                {selectedTapModal.hourGroups.map((grp) => (
+                {selectedTapModal.hourGroups.map(grp => (
                   <div key={grp.hourStartMs || grp.ordinalLabel} className="hour-group-section">
                     <div className="hour-group-header">
                       <div className="hour-group-title">
@@ -1647,12 +2553,12 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                         <span className="hour-window-text num-tabular">{grp.timeRange}</span>
                       </div>
                       <div className="hour-group-pills num-tabular">
-                        <span className="hour-stat-pill">{grp.taps.length} {grp.taps.length === 1 ? 'Tap' : 'Taps'}</span>
-                        <span className="hour-stat-pill breaks">
-                          Spindle Breaks ({selectedTapModal.sideShort}): {grp.spindleBreaks}
+                        <span className="hour-stat-pill">
+                          {grp.taps.length} {grp.taps.length === 1 ? 'Tap' : 'Taps'}
                         </span>
+                        <span className="hour-stat-pill breaks">Spindle Breaks: {grp.spindleBreaks}</span>
                         <span className="hour-stat-pill em">
-                          {selectedTapModal.sideShort} EM: {grp.em > 0 ? `${grp.em.toFixed(2)} min` : '0.00 min'}
+                          EM: {grp.em > 0 ? `${grp.em.toFixed(2)} min` : '0.00 min'}
                         </span>
                       </div>
                     </div>
@@ -1661,25 +2567,26 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                       <thead>
                         <tr>
                           <th style={{ width: '115px' }}>Tap Sequence</th>
-                          <th>Timestamp</th>
-                          <th>Sensor / Station Node</th>
+                          <th>Timestamp (IST)</th>
+                          <th>Sensor / Side</th>
                           <th>Spindle Breaks (Until Next Tap)</th>
-                          <th>Interval Gap Duration</th>
+                          <th>Interval Gap</th>
                         </tr>
                       </thead>
                       <tbody>
                         {grp.taps.map((tap, idx) => (
-                          <tr key={`${tap.tapNumber ?? idx}-${tap.time}`}>
+                          <tr key={`${tap.tapNumber ?? idx}-${tap.time}-${idx}`}>
                             <td>
                               <span className="tap-badge-pill num-tabular">Tap #{tap.tapNumber ?? idx + 1}</span>
                             </td>
                             <td>
-                              <strong className="time-text num-tabular">
-                                {formatIstTime(tap.time, true)}
-                              </strong>
+                              <strong className="time-text num-tabular">{formatIstTime(tap.time, true)}</strong>
                             </td>
                             <td>
-                              <span className="device-tag-pill num-tabular">{tap.resolvedDeviceId}</span>
+                              <span className="device-tag-pill num-tabular">
+                                {tap.resolvedDeviceId}
+                                {tap.side ? ` · ${tap.side}` : ''}
+                              </span>
                             </td>
                             <td>
                               <div className="flex flex-col items-start gap-0.5">
@@ -1689,24 +2596,21 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                                       ? 'bg-orange-50 text-orange-700 border border-orange-200'
                                       : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                                   }`}
-                                  title={
-                                    tap.nextTapTime
-                                      ? `Breaks from ${formatIstTime(tap.time, true)} until ${formatIstTime(tap.nextTapTime, true)}`
-                                      : `Breaks recorded after ${formatIstTime(tap.time, true)} through ongoing shift`
-                                  }
                                 >
                                   {tap.spindleBreaks} {tap.spindleBreaks === 1 ? 'Break' : 'Breaks'}
                                 </span>
-                                <span className="text-[10px] font-semibold text-slate-500 num-tabular">
-                                  {tap.nextTapTime
-                                    ? `→ ${formatIstTime(tap.nextTapTime)}`
-                                    : '→ ongoing'}
+                                <span className="text-xs font-semibold text-slate-500 num-tabular">
+                                  {tap.nextTapTime ? `→ ${formatIstTime(tap.nextTapTime)}` : '→ ongoing'}
                                 </span>
                               </div>
                             </td>
                             <td>
                               {tap.gapMinutes && tap.gapMinutes > 0 ? (
-                                <span className={`gap-badge ${tap.gapMinutes > 5 ? 'gap-warn' : ''}`}>
+                                <span
+                                  className={`gap-badge ${
+                                    tap.gapMinutes > effectiveTargets.targetGapMin ? 'gap-warn' : ''
+                                  }`}
+                                >
                                   ⏱️ {tap.gapMinutes.toFixed(1)} min gap
                                 </span>
                               ) : (
@@ -1729,11 +2633,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
             </div>
 
             <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-secondary cursor-pointer"
-                onClick={closeTapModal}
-              >
+              <button type="button" className="btn btn-secondary cursor-pointer" onClick={closeTapModal}>
                 Close Inspector
               </button>
             </div>
@@ -1741,13 +2641,13 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         </div>
       )}
 
-      {/* Production Report Dialog Component */}
+      {/* PRODUCTION REPORT DIALOG */}
       {productionReportOpen && (
         <div className="modal-backdrop" onClick={() => setProductionReportOpen(false)}>
           <section
             className="modal-content tap-modal"
             style={{ maxWidth: '1000px', width: '95%' }}
-            onClick={(e) => e.stopPropagation()}
+            onClick={e => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
           >
@@ -1759,64 +2659,59 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                 </div>
                 <h3 className="modal-title">Production Report</h3>
                 <p className="modal-subtitle">
-                  Hourly speed, counts and output entries with the logged-in operator&apos;s taps, gaps and rounds for that hour.
+                  Live paired frame telemetry and hourly output entries for the selected date and shift.
                 </p>
               </div>
               <button
                 type="button"
                 className="btn-close cursor-pointer"
                 onClick={() => setProductionReportOpen(false)}
+                title="Close"
               >
                 ✕
               </button>
             </div>
 
             <div className="modal-body">
-              {/* LIVE PAIRED MACHINE TELEMETRY SECTION */}
-              <div className="mb-5 rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between pb-3 border-b border-rose-200 mb-3 gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                    <div>
-                      <h4 className="text-sm font-black uppercase tracking-wider text-rose-950 flex items-center gap-2">
-                        Live Paired Machines Telemetry
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-white text-rose-700 border border-rose-200">
-                          {assignedMachineMetrics.length} {assignedMachineMetrics.length === 1 ? 'Machine' : 'Machines'}
-                        </span>
-                      </h4>
-                      <p className="text-xs text-rose-800/80 mt-0.5">
-                        Live stream from MAG SPinFO mapped to floor frames ({assignedMachinesLabel || 'Active Pairs'})
-                      </p>
-                    </div>
+              <div className="mb-5 p-4 rounded-xl bg-rose-50/50 border border-rose-200/80">
+                <div className="flex flex-wrap items-center justify-between pb-3 border-b border-rose-200/60 mb-3 gap-2">
+                  <div>
+                    <h4 className="text-sm font-black uppercase tracking-wider text-rose-950">
+                      Live Paired Machine Telemetry Output
+                    </h4>
+                    <p className="text-xs text-rose-800/80 font-medium mt-0.5">
+                      Real-time frame yield mapped from active operator rounds
+                    </p>
                   </div>
                   <div className="flex items-center gap-3">
                     <div className="text-right">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-rose-700">Total Live Yield</div>
-                      <div className="text-base font-black text-emerald-800 num-tabular">
+                      <span className="text-xs font-extrabold uppercase tracking-widest text-rose-800 block">
+                        Total Yield
+                      </span>
+                      <strong className="text-lg font-black text-rose-950 num-tabular">
                         {totalLiveProduction.toLocaleString()} kg
-                      </div>
+                      </strong>
                     </div>
                     {totalAssignedTarget > 0 && (
-                      <div className="text-right pl-3 border-l border-rose-200">
-                        <div className="text-[10px] font-bold uppercase tracking-wider text-rose-700">Yield %</div>
-                        <div className="text-base font-black text-rose-900 num-tabular">
+                      <div className="px-3 py-1 bg-white rounded-lg border border-rose-200 text-center">
+                        <span className="text-xs font-bold uppercase tracking-wider text-slate-400 block">Yield %</span>
+                        <strong className="text-sm font-black text-emerald-700 num-tabular">
                           {avgAssignedYield}%
-                        </div>
+                        </strong>
                       </div>
                     )}
                   </div>
                 </div>
 
-                <div className="table-container modal-table-wrap bg-white rounded-lg border border-rose-200 overflow-x-auto shadow-2xs">
+                <div className="table-container modal-table-wrap bg-white rounded-lg border border-rose-200/50">
                   <table className="refined-table modal-table text-xs w-full">
-                    <thead className="bg-rose-100/60 text-stone-700">
+                    <thead>
                       <tr>
-                        <th>Machine / Profile</th>
-                        <th>Paired Frame</th>
-                        <th>Operator</th>
-                        <th className="text-right">Live Speed</th>
-                        <th className="text-right">Count</th>
-                        <th className="text-right font-black text-rose-950">Shift Output</th>
+                        <th>Assigned Frame</th>
+                        <th>IoT Unit</th>
+                        <th>Status &amp; Count</th>
+                        <th className="text-right">Speed</th>
+                        <th className="text-right">Production</th>
                         <th className="text-right">Target</th>
                         <th className="text-right">Yield %</th>
                         <th className="text-right">Waste %</th>
@@ -1824,73 +2719,37 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                       </tr>
                     </thead>
                     <tbody>
-                      {assignedMachineMetrics.map((am, idx) => (
-                        <tr key={idx} className="hover:bg-rose-50/40">
+                      {assignedMachineMetrics.map((am, i) => (
+                        <tr key={i}>
+                          <td className="font-black text-slate-900 num-tabular">{am.frameNo || am.rfNo}</td>
                           <td>
-                            <strong className="text-stone-900 font-bold">{am.frameNo || am.rawId}</strong>
-                            {am.profileName && am.profileName !== am.frameNo && (
-                              <span className="ml-1 text-[11px] text-stone-500 font-medium">({am.profileName})</span>
-                            )}
-                          </td>
-                          <td>
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="px-1.5 py-0.5 rounded text-[11px] font-black bg-blue-100 text-blue-900 border border-blue-200">
-                                {am.rfNo}
-                              </span>
-                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                am.runStatus === 'RUN' ? 'bg-emerald-100 text-emerald-800' :
-                                am.runStatus === 'DOFF' ? 'bg-amber-100 text-amber-800' :
-                                'bg-rose-100 text-rose-800'
-                              }`}>
-                                {am.runStatus === 'RUN' ? 'Running' : am.runStatus === 'DOFF' ? 'Doffing' : 'Stopped'}
-                              </span>
-                            </div>
-                          </td>
-                          <td>
-                            <span className="font-semibold text-stone-800">
-                              {am.operatorName || am.operatorId || 'Floor Assigned'}
+                            <span className="px-2 py-0.5 rounded bg-teal-50 text-teal-800 font-bold border border-teal-200 text-xs num-tabular">
+                              {am.rfNo}
                             </span>
                           </td>
-                          <td className="text-right font-mono font-bold text-stone-900">
-                            {am.speed ? `${am.speed.toLocaleString()} rpm` : '0 rpm'}
+                          <td>
+                            <span className="font-bold text-slate-800">{am.runStatus}</span>
+                            {am.count && <span className="text-slate-500 ml-1.5">· {am.count}</span>}
                           </td>
-                          <td className="text-right font-medium text-stone-700">
-                            {am.count || '—'}
+                          <td className="text-right font-mono font-bold text-slate-700">
+                            {am.speed > 0 ? `${am.speed.toLocaleString()} rpm` : '0 rpm'}
                           </td>
-                          <td className="text-right font-mono font-black text-emerald-700 text-sm">
+                          <td className="text-right font-mono font-black text-emerald-700">
                             {am.liveProduction.toFixed(2)} kg
                           </td>
-                          <td className="text-right font-mono text-stone-600">
+                          <td className="text-right font-mono text-slate-500">
                             {am.targetProduction ? `${am.targetProduction.toFixed(2)} kg` : '—'}
                           </td>
-                          <td className="text-right font-mono font-bold">
-                            <span className={am.yieldPercent >= 90 ? 'text-emerald-700' : 'text-amber-700'}>
-                              {am.yieldPercent}%
-                            </span>
-                          </td>
-                          <td className="text-right font-mono text-stone-700">
-                            {am.waste ? `${am.waste.toFixed(2)}%` : '0.00%'}
-                          </td>
-                          <td className="text-right font-mono text-stone-700">
-                            {am.breaks}
-                          </td>
+                          <td className="text-right font-mono font-bold text-slate-900">{am.yieldPercent}%</td>
+                          <td className="text-right font-mono text-amber-700">{am.waste}%</td>
+                          <td className="text-right font-mono font-bold text-slate-900">{am.breaks}</td>
                         </tr>
                       ))}
-                      {assignedMachineMetrics.length > 1 && (
-                        <tr className="bg-rose-100/70 font-black border-t-2 border-rose-300">
-                          <td colSpan={5} className="text-rose-950 uppercase tracking-wider text-right pr-3 font-extrabold">
-                            Total Assigned Machines Output:
+                      {assignedMachineMetrics.length === 0 && (
+                        <tr>
+                          <td colSpan={9} className="empty-table-cell text-center py-4 text-slate-500">
+                            No paired live machine telemetry detected for current filter.
                           </td>
-                          <td className="text-right font-mono font-black text-emerald-800 text-sm">
-                            {totalLiveProduction.toFixed(2)} kg
-                          </td>
-                          <td className="text-right font-mono text-stone-800">
-                            {totalAssignedTarget ? `${totalAssignedTarget.toFixed(2)} kg` : '—'}
-                          </td>
-                          <td className="text-right font-mono text-emerald-800 font-extrabold">
-                            {avgAssignedYield}%
-                          </td>
-                          <td colSpan={2}></td>
                         </tr>
                       )}
                     </tbody>
@@ -1904,7 +2763,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   <input
                     type="date"
                     value={reportDate}
-                    onChange={(e) => {
+                    onChange={e => {
                       setReportDate(e.target.value);
                       loadDialogProductionRows(e.target.value, reportShiftId, reportMachineId, reportEmployeeId);
                     }}
@@ -1916,14 +2775,16 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   <div className="select-wrapper">
                     <select
                       value={reportShiftId}
-                      onChange={(e) => {
+                      onChange={e => {
                         setReportShiftId(e.target.value);
                         loadDialogProductionRows(reportDate, e.target.value, reportMachineId, reportEmployeeId);
                       }}
                     >
                       <option value="">All shifts</option>
                       {shifts.map(s => (
-                        <option key={s.shiftId} value={s.shiftId}>{s.name || s.shiftName || 'Shift'}</option>
+                        <option key={s.shiftId} value={s.shiftId}>
+                          {s.name || s.shiftName || 'Shift'}
+                        </option>
                       ))}
                     </select>
                   </div>
@@ -1933,7 +2794,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   <div className="select-wrapper">
                     <select
                       value={reportEmployeeId}
-                      onChange={(e) => {
+                      onChange={e => {
                         setReportEmployeeId(e.target.value);
                         loadDialogProductionRows(reportDate, reportShiftId, reportMachineId, e.target.value);
                       }}
@@ -1952,14 +2813,16 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   <div className="select-wrapper">
                     <select
                       value={reportMachineId}
-                      onChange={(e) => {
+                      onChange={e => {
                         setReportMachineId(e.target.value);
                         loadDialogProductionRows(reportDate, reportShiftId, e.target.value, reportEmployeeId);
                       }}
                     >
                       <option value="">All machines</option>
                       {machineOptions.map(m => (
-                        <option key={m.value} value={m.value}>{m.label}</option>
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
                       ))}
                     </select>
                   </div>
@@ -1984,34 +2847,44 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                   <tbody>
                     {reportLoading ? (
                       <tr>
-                        <td colSpan={9} className="empty-table-cell">Loading production entries...</td>
-                      </tr>
-                    ) : reportRows.map((r, i) => (
-                      <tr key={i}>
-                        <td><span className="machine-tag num-tabular">{r.machineId}</span></td>
-                        <td>
-                          <strong>{employeeDisplayName(r.employeeId, r.employeeName)}</strong>
-                        </td>
-                        <td className="text-right num-tabular">{r.speed?.toLocaleString()}</td>
-                        <td className="text-right num-tabular">{r.counts}</td>
-                        <td className="text-right num-tabular font-bold">
-                          <span style={{ color: (r.productionOutput || 0) < 140 ? '#ef4444' : '#10b981' }}>
-                            {r.productionOutput?.toLocaleString()}
-                          </span>
-                        </td>
-                        <td className="text-right num-tabular">{r.tapCount ?? '—'}</td>
-                        <td className="text-right num-tabular">{(r.gapMinutes || 0).toFixed(1)} mins</td>
-                        <td className="text-right num-tabular">{r.roundsCompleted ?? '—'}</td>
-                        <td>
-                          <span className="text-stone-600 font-medium">
-                            {r.enteredAt ? new Date(r.enteredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
-                          </span>
+                        <td colSpan={9} className="empty-table-cell">
+                          Loading production entries...
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      reportRows.map((r, i) => (
+                        <tr key={i}>
+                          <td>
+                            <span className="machine-tag num-tabular">{r.machineId}</span>
+                          </td>
+                          <td>
+                            <strong>{employeeDisplayName(r.employeeId, r.employeeName)}</strong>
+                          </td>
+                          <td className="text-right num-tabular">{r.speed?.toLocaleString()}</td>
+                          <td className="text-right num-tabular">{r.counts}</td>
+                          <td className="text-right num-tabular font-bold">
+                            <span style={{ color: (r.productionOutput || 0) < 140 ? '#ef4444' : '#10b981' }}>
+                              {r.productionOutput?.toLocaleString()}
+                            </span>
+                          </td>
+                          <td className="text-right num-tabular">{r.tapCount ?? '—'}</td>
+                          <td className="text-right num-tabular">{(r.gapMinutes || 0).toFixed(1)} mins</td>
+                          <td className="text-right num-tabular">{r.roundsCompleted ?? '—'}</td>
+                          <td>
+                            <span className="text-stone-600 font-medium">
+                              {r.enteredAt
+                                ? new Date(r.enteredAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                : '—'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                     {!reportLoading && !reportRows.length && (
                       <tr>
-                        <td colSpan={9} className="empty-table-cell">No hourly production entries found.</td>
+                        <td colSpan={9} className="empty-table-cell">
+                          No hourly production entries found.
+                        </td>
                       </tr>
                     )}
                   </tbody>

@@ -419,7 +419,13 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
               const wId = entry.siderIds?.[sIdx] || (sIdx === 0 ? entry.siderId : '');
               if (!wId) continue;
               const wObj = resolveWorker(wId, entry.siderName, workers);
-              if (wObj.id === targetWorker.id || wObj.tNo === targetWorker.tNo || (wObj.name && wObj.name.toLowerCase() === targetWorker.name.toLowerCase())) {
+              const bothHaveRealTNo = isTNoReal(wObj.tNo) && isTNoReal(targetWorker.tNo);
+              const isMatch = bothHaveRealTNo
+                ? wObj.tNo.trim().toUpperCase() === targetWorker.tNo.trim().toUpperCase()
+                : wObj.id === targetWorker.id ||
+                  (wObj.tNo && targetWorker.tNo && wObj.tNo === targetWorker.tNo) ||
+                  (!bothHaveRealTNo && wObj.name && wObj.name.toLowerCase().trim() === targetWorker.name.toLowerCase().trim());
+              if (isMatch) {
                 if (sIdx === 0) matchedLh = true;
                 else if (sIdx === 1) matchedRh = true;
                 else extraMatched += 1;
@@ -509,10 +515,16 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
   }, [individualLedger]);
 
   const individualEmAverage = useMemo(() => {
-    const emEntries = individualLedger.filter(item => item.em !== undefined && item.em > 0);
-    return emEntries.length > 0
-      ? emEntries.reduce((sum, item) => sum + item.em!, 0) / emEntries.length
-      : 0;
+    let emSum = 0;
+    let sidesTotal = 0;
+    individualLedger.forEach(item => {
+      if (item.em !== undefined && item.em > 0) {
+        const sides = item.sidesCount ?? 1;
+        emSum += item.em * sides;
+        sidesTotal += sides;
+      }
+    });
+    return sidesTotal > 0 ? emSum / sidesTotal : 0;
   }, [individualLedger]);
 
   const combinedIndividualLedger = useMemo(() => {
@@ -656,7 +668,13 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
               const wId = entry.siderIds?.[sIdx] || (sIdx === 0 ? entry.siderId : '');
               if (!wId) continue;
               const wObj = resolveWorker(wId, entry.siderName, workers);
-              if (wObj.id === targetWorker.id || wObj.tNo === targetWorker.tNo || (wObj.name && wObj.name.toLowerCase() === targetWorker.name.toLowerCase())) {
+              const bothHaveRealTNo = isTNoReal(wObj.tNo) && isTNoReal(targetWorker.tNo);
+              const isMatch = bothHaveRealTNo
+                ? wObj.tNo.trim().toUpperCase() === targetWorker.tNo.trim().toUpperCase()
+                : wObj.id === targetWorker.id ||
+                  (wObj.tNo && targetWorker.tNo && wObj.tNo === targetWorker.tNo) ||
+                  (!bothHaveRealTNo && wObj.name && wObj.name.toLowerCase().trim() === targetWorker.name.toLowerCase().trim());
+              if (isMatch) {
                 if (sIdx === 0) matchedLh = true;
                 else if (sIdx === 1) matchedRh = true;
                 else extraMatched += 1;
@@ -785,7 +803,7 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
     matchingReports.forEach(report => {
       if (!report.entries) return;
 
-      const dailyIncentives = new Map<string, { workerObj: Sider; payout: number; gps: number; entryCount: number; emSum: number; emCount: number }>();
+      const dailyIncentives = new Map<string, { workerObj: Sider; payout: number; gps: number; entryCount: number; emSum: number; emCount: number; shiftsSet: Set<string> }>();
 
       report.entries.forEach(entry => {
         const shiftNum = entry.shift === 'I' ? 1 : entry.shift === 'II' ? 2 : 3;
@@ -796,7 +814,7 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
         const hasEm = emValue !== undefined && emValue > 0;
 
         const numSlots = entry.siderIds?.length || (entry.siderId ? 1 : 2);
-        for (let sIdx = 0; sIdx < Math.min(2, Math.max(1, numSlots)); sIdx++) {
+        for (let sIdx = 0; sIdx < Math.min(4, Math.max(1, numSlots)); sIdx++) {
           const wId = entry.siderIds?.[sIdx] || (sIdx === 0 ? entry.siderId : '');
           if (!wId) continue;
           const cleanId = String(wId).trim().toUpperCase();
@@ -815,10 +833,11 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
           if (!key) continue;
 
           const payout = calculateSiderSlotIncentive(entry, sIdx, report, rules, workers, entry.shed || report.shed);
-          const existing = dailyIncentives.get(key) || { workerObj, payout: 0, gps: 0, entryCount: 0, emSum: 0, emCount: 0 };
+          const existing = dailyIncentives.get(key) || { workerObj, payout: 0, gps: 0, entryCount: 0, emSum: 0, emCount: 0, shiftsSet: new Set<string>() };
           existing.payout += payout;
           existing.gps += entry.gpsActual;
           existing.entryCount += 1;
+          if (entry.shift) existing.shiftsSet.add(`${report.date}__${entry.shift}`);
           if (hasEm) {
             existing.emSum += emValue!;
             existing.emCount += 1;
@@ -849,10 +868,11 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
           const workerObj = resolveWorker(gid, undefined, workers);
           const key = workerObj.tNo || workerObj.id;
 
-          const existing = dailyIncentives.get(key) || { workerObj, payout: 0, gps: 0, entryCount: 0, emSum: 0, emCount: 0 };
+          const existing = dailyIncentives.get(key) || { workerObj, payout: 0, gps: 0, entryCount: 0, emSum: 0, emCount: 0, shiftsSet: new Set<string>() };
           existing.payout += payout;
           existing.gps += minGpsEntry.gpsActual;
           existing.entryCount += 1;
+          existing.shiftsSet.add(`${report.date}__${shift}`);
           dailyIncentives.set(key, existing);
         });
       });
@@ -2735,10 +2755,16 @@ export const IncentiveLedgerReport: React.FC<IncentiveLedgerReportProps> = ({
             const rawLedger = getWorkerLedgerForMonth(workerRow.workerId, selectedMonth, selectedYear);
             const combinedRows = combineLedgerEntriesByShift(rawLedger);
             const workerTotal = rawLedger.reduce((sum, item) => sum + item.incentive, 0);
-            const emEntries = rawLedger.filter(item => item.em !== undefined && item.em > 0);
-            const emAverage = emEntries.length > 0
-              ? emEntries.reduce((sum, item) => sum + item.em!, 0) / emEntries.length
-              : 0;
+            let printEmSum = 0;
+            let printEmSides = 0;
+            rawLedger.forEach(item => {
+              if (item.em !== undefined && item.em > 0) {
+                const sides = item.sidesCount ?? 1;
+                printEmSum += item.em * sides;
+                printEmSides += sides;
+              }
+            });
+            const emAverage = printEmSides > 0 ? printEmSum / printEmSides : 0;
             const shedName = (shed || history[0]?.shed || 'Shed 1').toUpperCase();
             const monthLabelStr = `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${selectedYear}`;
 
