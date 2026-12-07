@@ -124,7 +124,7 @@ export const MachineDailyIncentive: React.FC<MachineDailyIncentiveProps> = ({
       // For KTTM, default to 1 slot (single whole-machine sider) if not explicitly set
       // For other sheds, default to 2 slots (LH and RH)
       const defaultSlots = isKttm ? 1 : 2;
-      const numSlots = machineSiderCounts[frameNo] !== undefined ? machineSiderCounts[frameNo] : defaultSlots;
+      const numSlots = Math.min(2, machineSiderCounts[frameNo] !== undefined ? machineSiderCounts[frameNo] : defaultSlots);
       
       // Compute machine-wide counts
       const machineEntries = report.entries.filter(e => e.frameNo === frameNo);

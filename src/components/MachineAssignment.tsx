@@ -174,27 +174,14 @@ export const MachineAssignment: React.FC<MachineAssignmentProps> = ({
   const gaiterDeptWorkers = workers.filter(w => w.department?.toLowerCase().includes('gaiter'));
   const otherGaiterWorkers = workers.filter(w => !w.department?.toLowerCase().includes('gaiter'));
 
-  // Check the maximum number of siders needed across all machines in the current view (supports 1, 2, 3, or 4 siders)
-  const maxSidesInView = useMemo(() => {
-    let maxSides = 2;
-    filteredEntriesWithIndex.forEach(({ entry }) => {
-      const configured = machineSiderCounts[entry.frameNo];
-      if (configured !== undefined && configured > maxSides) {
-        maxSides = configured;
-      }
-    });
-    return maxSides;
-  }, [filteredEntriesWithIndex, machineSiderCounts]);
+  // All spinning machines strictly have at most 2 sides (LH and RH)
+  const maxSidesInView = 2;
 
   // Calculate allocation statistics for current view
   const totalMachinesInView = filteredEntriesWithIndex.length;
   const staffedLhCount = filteredEntriesWithIndex.filter(({ entry }) => (entry.siderIds?.[0] || entry.siderId)).length;
-  const rhNeededCount = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 2).length;
-  const staffedRhCount = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 2 && entry.siderIds?.[1]).length;
-  const s3NeededCount = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 3).length;
-  const staffedS3Count = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 3 && entry.siderIds?.[2]).length;
-  const s4NeededCount = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 4).length;
-  const staffedS4Count = filteredEntriesWithIndex.filter(({ entry }) => (machineSiderCounts[entry.frameNo] ?? 2) >= 4 && entry.siderIds?.[3]).length;
+  const rhNeededCount = filteredEntriesWithIndex.filter(({ entry }) => Math.min(2, machineSiderCounts[entry.frameNo] ?? 2) >= 2).length;
+  const staffedRhCount = filteredEntriesWithIndex.filter(({ entry }) => Math.min(2, machineSiderCounts[entry.frameNo] ?? 2) >= 2 && entry.siderIds?.[1]).length;
 
   const currentReport = {
     date: selectedDate,
@@ -673,8 +660,6 @@ export const MachineAssignment: React.FC<MachineAssignmentProps> = ({
               </h3>
               <p className="text-[11px] text-stone-500 font-medium mt-0.5">
                 Staffing: {staffedLhCount}/{totalMachinesInView} LH · {staffedRhCount}/{rhNeededCount} RH
-                {s3NeededCount > 0 && ` · ${staffedS3Count}/${s3NeededCount} S3`}
-                {s4NeededCount > 0 && ` · ${staffedS4Count}/${s4NeededCount} S4`}
               </p>
             </div>
           </div>
@@ -727,9 +712,10 @@ export const MachineAssignment: React.FC<MachineAssignmentProps> = ({
                 </tr>
               ) : (
                 filteredEntriesWithIndex.map(({ entry, idx }) => {
-                  const targetSides = machineSiderCounts[entry.frameNo] !== undefined 
-                    ? machineSiderCounts[entry.frameNo] 
-                    : 2;
+                  const targetSides = Math.min(
+                    2,
+                    machineSiderCounts[entry.frameNo] !== undefined ? machineSiderCounts[entry.frameNo] : 2
+                  );
 
                   const lhWorkerId = entry.siderIds?.[0] || entry.siderId || '';
                   const rhWorkerId = entry.siderIds?.[1] || '';
