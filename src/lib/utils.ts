@@ -832,6 +832,50 @@ export function generateUUID(): string {
  *   (3) -> 75% + 25%: 75% from 1st 2-side machine + 25% from 3rd side machine
  *   (4) -> 75% + 50%: 75% from 1st 2-side machine + 50% from 3rd & 4th side machine
  */
+export function isRealTokenNo(tNo?: string | null): boolean {
+  if (!tNo) return false;
+  const clean = String(tNo).trim();
+  const lower = clean.toLowerCase();
+  if (!clean || clean === '-' || clean === '--' || lower === 'n/a' || lower === 'na' || lower === 'none' || lower === 'unknown') {
+    return false;
+  }
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) return false;
+  if (lower.startsWith('t-') || lower.startsWith('w-')) return false;
+  return true;
+}
+
+export function isSameWorkerAllocation(
+  rawId: string | undefined | null,
+  rawName: string | undefined | null,
+  targetWorker: Sider,
+  workers: Sider[]
+): boolean {
+  const invalidMarkers = ['UNASSIGNED', '-', '--', 'NO SIDER', 'NONE', 'N/A', 'NULL', 'UNDEFINED', '0'];
+  const cleanRaw = String(rawId || '').trim();
+  if (!cleanRaw || invalidMarkers.includes(cleanRaw.toUpperCase())) return false;
+
+  const resolved = resolveWorker(cleanRaw, rawName || undefined, workers);
+  const targetHasTNo = isRealTokenNo(targetWorker.tNo);
+  const resolvedHasTNo = isRealTokenNo(resolved.tNo);
+
+  if (targetHasTNo && resolvedHasTNo) {
+    return resolved.tNo.trim().toUpperCase() === targetWorker.tNo.trim().toUpperCase();
+  }
+  if (targetWorker.id && resolved.id && targetWorker.id === resolved.id) {
+    return true;
+  }
+  if (targetHasTNo && cleanRaw.toUpperCase() === targetWorker.tNo.trim().toUpperCase()) {
+    return true;
+  }
+  if (targetWorker.id && cleanRaw.toUpperCase() === targetWorker.id.trim().toUpperCase()) {
+    return true;
+  }
+  if (!targetHasTNo && !resolvedHasTNo && resolved.name && targetWorker.name) {
+    return resolved.name.trim().toLowerCase() === targetWorker.name.trim().toLowerCase();
+  }
+  return false;
+}
+
 export function calculateSiderSlotIncentive(
   entry: ProductionEntry,
   slotIdx: number,
@@ -868,23 +912,12 @@ export function calculateSiderSlotIncentive(
   const baseIncentive = calculateIncentive(entry, rules, report.date, effectiveShed);
   if (baseIncentive <= 0) return 0;
 
-  // Check matching on THIS entry
+  // Check matching on THIS entry strictly by token number & worker identity (same-name different-token kept separate)
   const raw0 = (entry.siderIds && entry.siderIds.length > 0 ? (entry.siderIds[0] || '') : (entry.siderId || '')).trim();
   const raw1 = (entry.siderIds && entry.siderIds.length > 1 ? (entry.siderIds[1] || '') : '').trim();
 
-  const is0Match = Boolean(raw0 && !invalidMarkers.includes(raw0.toUpperCase()) && (() => {
-    const w0 = resolveWorker(raw0, entry.siderName, workers);
-    return (w0.tNo && worker.tNo && w0.tNo.toUpperCase() === worker.tNo.toUpperCase()) ||
-           (w0.id && worker.id && w0.id.toUpperCase() === worker.id.toUpperCase()) ||
-           (w0.name && worker.name && w0.name.toLowerCase().trim() === worker.name.toLowerCase().trim());
-  })());
-
-  const is1Match = Boolean(raw1 && !invalidMarkers.includes(raw1.toUpperCase()) && (() => {
-    const w1 = resolveWorker(raw1, undefined, workers);
-    return (w1.tNo && worker.tNo && w1.tNo.toUpperCase() === worker.tNo.toUpperCase()) ||
-           (w1.id && worker.id && w1.id.toUpperCase() === worker.id.toUpperCase()) ||
-           (w1.name && worker.name && w1.name.toLowerCase().trim() === worker.name.toLowerCase().trim());
-  })());
+  const is0Match = isSameWorkerAllocation(raw0, entry.siderName, worker, workers);
+  const is1Match = isSameWorkerAllocation(raw1, undefined, worker, workers);
 
   // Ensure this specific slot matches the worker being evaluated
   if (slotIdx === 0 && !is0Match) return 0;
@@ -894,29 +927,14 @@ export function calculateSiderSlotIncentive(
   const sidesOnThisMachine = (is0Match && is1Match) ? 2 : (is0Match || is1Match ? 1 : 0);
   if (sidesOnThisMachine === 0) return 0;
 
-  // KTTM RULE: "if worker assigned for 1 side 50% , 2sides 100% no 3rd and 4th side"
-  // SPECIAL EXCEPTION: For 20/1-CW-WVG in KTTM, if an operator is assigned for one side, give them the whole amount (100%).
-  // If two operators are assigned (one for LH, another for RH), give them both 100%.
-  // For all other counts in KTTM: 1 side gets 50%, 2 sides get 100% (50% per slot).
+  // KTTM RULE: "operator gets 1 side 50% and 2 sides 100%" (for all KTTM counts)
   if (isKttm) {
     if (!worker || (!worker.id && !worker.tNo && !worker.name)) return 0;
-
-    const normCount = normalizeCountName(entry.count || '');
-    const upperCount = (entry.count || '').toUpperCase().trim();
-    const isSpecial20CW = 
-      isCountNameMatching(entry.count || '', '20/1-CW-WVG') || 
-      normCount === '201cwwvg' || 
-      normCount.startsWith('201cw') ||
-      (upperCount.includes('20/1') && upperCount.includes('CW'));
-
-    if (isSpecial20CW) {
-      return baseIncentive;
-    }
 
     if (sidesOnThisMachine === 1) {
       return Math.floor(baseIncentive * 0.5);
     }
-    return Math.floor(baseIncentive / 2);
+    return exactAmount(baseIncentive / 2);
   }
 
   // SHED 1, 2, 3 RULE:
@@ -934,19 +952,8 @@ export function calculateSiderSlotIncentive(
     const eRaw0 = (e.siderIds && e.siderIds.length > 0 ? (e.siderIds[0] || '') : (e.siderId || '')).trim();
     const eRaw1 = (e.siderIds && e.siderIds.length > 1 ? (e.siderIds[1] || '') : '').trim();
 
-    const m0 = Boolean(eRaw0 && !invalidMarkers.includes(eRaw0.toUpperCase()) && (() => {
-      const w0 = resolveWorker(eRaw0, e.siderName, workers);
-      return (w0.tNo && worker.tNo && w0.tNo.toUpperCase() === worker.tNo.toUpperCase()) ||
-             (w0.id && worker.id && w0.id.toUpperCase() === worker.id.toUpperCase()) ||
-             (w0.name && worker.name && w0.name.toLowerCase().trim() === worker.name.toLowerCase().trim());
-    })());
-
-    const m1 = Boolean(eRaw1 && !invalidMarkers.includes(eRaw1.toUpperCase()) && (() => {
-      const w1 = resolveWorker(eRaw1, undefined, workers);
-      return (w1.tNo && worker.tNo && w1.tNo.toUpperCase() === worker.tNo.toUpperCase()) ||
-             (w1.id && worker.id && w1.id.toUpperCase() === worker.id.toUpperCase()) ||
-             (w1.name && worker.name && w1.name.toLowerCase().trim() === worker.name.toLowerCase().trim());
-    })());
+    const m0 = isSameWorkerAllocation(eRaw0, e.siderName, worker, workers);
+    const m1 = isSameWorkerAllocation(eRaw1, undefined, worker, workers);
 
     if (m0 || m1) {
       const eBase = calculateIncentive(e, rules, report.date, e.shed || report.shed || effectiveShed);
@@ -958,7 +965,13 @@ export function calculateSiderSlotIncentive(
     }
   });
 
-  const totalSidesInShift = workerMachines.reduce((sum, m) => sum + m.sides, 0);
+  // Enforce max 2 machines per operator per shift (1..4 sides across at most 2 distinct machines)
+  const cappedWorkerMachines = workerMachines.slice(0, 2);
+  if (!cappedWorkerMachines.some(m => m.frameNo === entry.frameNo)) {
+    return 0;
+  }
+
+  const totalSidesInShift = cappedWorkerMachines.reduce((sum, m) => sum + m.sides, 0);
 
   // If worker is assigned 2 sides or only 1 side (<= 2): normal workload -> NO INCENTIVE (0%)
   // (sides)(incentive)
@@ -968,17 +981,17 @@ export function calculateSiderSlotIncentive(
     return 0;
   }
 
-  // Find 2-sided machines worked by this operator
-  const twoSideMachines = workerMachines.filter(m => m.sides === 2);
+  // Find 2-sided machines worked by this operator within the allowed 2 machines
+  const twoSideMachines = cappedWorkerMachines.filter(m => m.sides === 2);
 
   if (sidesOnThisMachine === 2) {
     const isFirstTwoSide = twoSideMachines.length > 0 && twoSideMachines[0].frameNo === entry.frameNo;
     if (isFirstTwoSide) {
-      // (3) or (4) sides: 75% from 1st 2-side machine (floor half-side split across 2 slots)
-      return Math.floor((baseIncentive * 0.75) / 2);
+      // (3) or (4) sides: 75% from 1st 2-side machine (split evenly across 2 slots without integer rounding)
+      return exactAmount((baseIncentive * 0.75) / 2);
     } else {
-      // (4) sides: 2nd 2-side machine (3rd and 4th sides): 50% from 2nd machine (floor half-side split)
-      return Math.floor((baseIncentive * 0.5) / 2);
+      // (4) sides: 2nd 2-side machine (3rd and 4th sides): 50% from 2nd machine (split evenly across 2 slots)
+      return exactAmount((baseIncentive * 0.5) / 2);
     }
   }
 

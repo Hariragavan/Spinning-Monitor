@@ -46,7 +46,7 @@ import { TelegramSettings } from '@/components/TelegramSettings';
 
 import { DailyReport, Sider, IncentiveRule, Shift, CountConversion, SystemSettings, ProductionEntry, FrameDailySummary, MachineEmData, FrozenMonthRecord, MachineMasterItem, Shed } from '@/types';
 import { getMonthKey, computeFrozenMonthRecord } from '@/lib/frozenMonths';
-import { cn, mergeDuplicateWorkers, calculateIncentive, calculateSiderSlotIncentive, getGaiterIncentive, resolveWorker, parseUniversalDate, parseUniversalDateParts, normalizeToCanonicalDate, generateUUID, normalizeCountName, normalizeShed, isSameShed, calculateUpdatedAllocationPeriods, formatIncentiveAmount } from '@/lib/utils';
+import { cn, mergeDuplicateWorkers, calculateIncentive, calculateSiderSlotIncentive, getGaiterIncentive, resolveWorker, isSameWorkerAllocation, parseUniversalDate, parseUniversalDateParts, normalizeToCanonicalDate, generateUUID, normalizeCountName, normalizeShed, isSameShed, calculateUpdatedAllocationPeriods, formatIncentiveAmount } from '@/lib/utils';
 import { apiClient } from '@/lib/api';
 import { ensureSixMachines, mockData, createDefaultReportForShed, getTodayUniversalDate, getYesterdayUniversalDate, shiftUniversalDate, parseExcelReport } from '@/lib/parser';
 import { isCountNameMatching, extractCountNumber } from '@/lib/utils';
@@ -749,12 +749,17 @@ export default function Home() {
       }
 
       if (data.settings) {
+        const rawCounts = (data.settings.machineSiderCounts && Object.keys(data.settings.machineSiderCounts).length > 0)
+          ? data.settings.machineSiderCounts
+          : (Object.keys(localSiderCounts).length > 0 ? localSiderCounts : (data.settings.machineSiderCounts || {}));
+        const clampedCounts: Record<string, number> = {};
+        Object.entries(rawCounts).forEach(([k, v]) => {
+          clampedCounts[k] = Math.max(1, Math.min(2, Number(v) || 2));
+        });
         setSettings(prev => ({ 
           ...prev, 
           ...data.settings,
-          machineSiderCounts: (data.settings.machineSiderCounts && Object.keys(data.settings.machineSiderCounts).length > 0)
-            ? data.settings.machineSiderCounts
-            : (Object.keys(localSiderCounts).length > 0 ? localSiderCounts : (data.settings.machineSiderCounts || {})),
+          machineSiderCounts: clampedCounts,
           gaiterCounts: {
             I: data.settings.gaiterCounts?.I ?? localGaiterCounts.I ?? 1,
             II: data.settings.gaiterCounts?.II ?? localGaiterCounts.II ?? 1,
@@ -1185,23 +1190,26 @@ export default function Home() {
     });
   };
 
-  // Assignments Handlers: supports same operator for both sides of same machine AND up to 2 machines in the same shift
+  // Assignments Handlers: supports same operator (matched by token + name) for 1-4 sides across up to 2 machines (never 3 machines)
   const assignWorkerToMachine = (entryIndex: number, siderId: string, slotIndex: number = 0) => {
     if (siderId) {
       let conflictMsg: string | null = null;
-      const worker = workers.find(w => w.id === siderId);
+      const worker = workers.find(w => w.id === siderId) || resolveWorker(siderId, undefined, workers);
       const name = worker ? worker.name : siderId;
+      const workerLabel = worker?.tNo ? `${name} (T.No ${worker.tNo})` : name;
       const targetEntry = activeDailyReport.entries[entryIndex];
       const targetShift = targetEntry?.shift || 'I';
       const targetFrame = targetEntry?.frameNo || '';
 
+      const entryHasTargetWorker = (entry: ProductionEntry) => {
+        const ids = entry.siderIds?.length ? entry.siderIds : (entry.siderId ? [entry.siderId] : []);
+        return ids.some(id => isSameWorkerAllocation(id, entry.siderName, worker, workers));
+      };
+
       // 1. Cross-shift check: worker can only work in one shift per day
-      activeDailyReport.entries.forEach((entry, idx) => {
-        if (entry.shift !== targetShift) {
-          const isAssigned = entry.siderId === siderId || (entry.siderIds && entry.siderIds.includes(siderId));
-          if (isAssigned) {
-            conflictMsg = `${name} is already assigned to Machine ${entry.frameNo} in Shift ${entry.shift}. A worker can only work in one shift per day.`;
-          }
+      activeDailyReport.entries.forEach((entry) => {
+        if (entry.shift !== targetShift && entryHasTargetWorker(entry)) {
+          conflictMsg = `${workerLabel} is already assigned to Machine ${entry.frameNo} in Shift ${entry.shift}. A worker can only work in one shift per day.`;
         }
       });
 
@@ -1209,8 +1217,8 @@ export default function Home() {
       if (activeDailyReport.gaiters) {
         (['I', 'II', 'III'] as Shift[]).forEach(shift => {
           const gaiterIds = activeDailyReport.gaiters?.[shift] || [];
-          if (gaiterIds.includes(siderId)) {
-            conflictMsg = `${name} is already assigned as a Gaiter in Shift ${shift} today.`;
+          if (gaiterIds.some(gid => isSameWorkerAllocation(gid, undefined, worker, workers))) {
+            conflictMsg = `${workerLabel} is already assigned as a Gaiter in Shift ${shift} today.`;
           }
         });
       }
@@ -1218,26 +1226,23 @@ export default function Home() {
       if (activeDailyReport.aiCones) {
         (['I', 'II', 'III'] as Shift[]).forEach(shift => {
           const aiConeIds = activeDailyReport.aiCones?.[shift] || [];
-          if (aiConeIds.includes(siderId)) {
-            conflictMsg = `${name} is already assigned as an AI Linkconer in Shift ${shift} today.`;
+          if (aiConeIds.some(aid => isSameWorkerAllocation(aid, undefined, worker, workers))) {
+            conflictMsg = `${workerLabel} is already assigned as an AI Linkconer in Shift ${shift} today.`;
           }
         });
       }
 
-      // 3. Machine allocation limit in the same shift: up to 2 distinct machines (both sides or single side)
+      // 3. Machine allocation limit in the same shift: up to 2 distinct machines (1, 2, 3, or 4 sides total; never 3 machines)
       if (!conflictMsg) {
         const assignedMachinesInShift = new Set<string>();
         activeDailyReport.entries.forEach((entry, idx) => {
-          if (entry.shift === targetShift && idx !== entryIndex) {
-            const hasWorker = entry.siderId === siderId || (entry.siderIds && entry.siderIds.includes(siderId));
-            if (hasWorker) {
-              assignedMachinesInShift.add(entry.frameNo);
-            }
+          if (entry.shift === targetShift && idx !== entryIndex && entryHasTargetWorker(entry)) {
+            assignedMachinesInShift.add(entry.frameNo);
           }
         });
 
         if (!assignedMachinesInShift.has(targetFrame) && assignedMachinesInShift.size >= 2) {
-          conflictMsg = `${name} is already allocated to 2 machines (${Array.from(assignedMachinesInShift).join(', ')}) in Shift ${targetShift}. An operator can be allocated to at most 2 machines.`;
+          conflictMsg = `${workerLabel} is already allocated to 2 machines (${Array.from(assignedMachinesInShift).join(', ')}) in Shift ${targetShift}. An operator can only be allocated to at most 2 machines (1–4 sides), never 3 machines.`;
         }
       }
 
@@ -2095,7 +2100,7 @@ export default function Home() {
   const updateMachineSides = (rfNo: string, newSides: number) => {
     const updatedCounts = {
       ...(settings.machineSiderCounts || {}),
-      [rfNo]: Math.max(1, Math.min(4, newSides))
+      [rfNo]: Math.max(1, Math.min(2, newSides))
     };
     const updated = { ...settings, machineSiderCounts: updatedCounts };
     setSettings(updated);
@@ -2109,7 +2114,7 @@ export default function Home() {
     const updatedCounts = { ...(settings.machineSiderCounts || {}) };
     configurableMachinesList.forEach(m => {
       if (settingsMachineShed === 'All' || (m.shed || 'Shed 1') === settingsMachineShed) {
-        updatedCounts[m.rfNo] = Math.max(1, Math.min(4, sides));
+        updatedCounts[m.rfNo] = Math.max(1, Math.min(2, sides));
       }
     });
     const updated = { ...settings, machineSiderCounts: updatedCounts };

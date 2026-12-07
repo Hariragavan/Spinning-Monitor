@@ -469,22 +469,29 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
   const handleConfirmCurrentShedOnly = async () => {
     if (!previewModal) return;
-    const { category, categoryTitle, shed, date, dailyReport, monthlyReports, emData } = previewModal;
+    const { category, categoryTitle, shed, date, dailyReport, monthlyReports } = previewModal;
 
     try {
       const activeReport = monthlyReports
-        ? (monthlyReports.find(r => normalizeShed(r.shed) === normalizeShed(shed)) || monthlyReports[0])
-        : dailyReport;
+        ? monthlyReports.find(r => normalizeShed(r.shed) === normalizeShed(shed))
+        : (dailyReport && (!dailyReport.shed || normalizeShed(dailyReport.shed) === normalizeShed(shed)) ? dailyReport : undefined);
 
-      if (!activeReport) return;
+      if (!activeReport || ((activeReport.entries?.length || 0) === 0 && (activeReport.summaries?.length || 0) === 0)) {
+        showToast('error', 'No shed data found', `No ${shed} records exist in this uploaded file.`);
+        return;
+      }
 
       const finalReport: DailyReport = {
         ...activeReport,
         shed,
         date: activeReport.date || date,
-        entries: (activeReport.entries || []).map(e => ({ ...e, shed })),
-        summaries: (activeReport.summaries || []).map(s => ({ ...s, shed })),
-        emData: emData || activeReport.emData
+        entries: (activeReport.entries || [])
+          .filter(e => !e.shed || normalizeShed(e.shed) === normalizeShed(shed))
+          .map(e => ({ ...e, shed })),
+        summaries: (activeReport.summaries || [])
+          .filter(s => !s.shed || normalizeShed(s.shed) === normalizeShed(shed))
+          .map(s => ({ ...s, shed })),
+        emData: activeReport.emData
       };
 
       if (finalReport.emData && onMachineEmUpdate) {
@@ -496,7 +503,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
         [category]: finalReport
       }));
       onUploadSuccess(finalReport);
-      showToast('success', 'Successfully uploaded', `${categoryTitle} for ${shed} saved successfully.`);
+      showToast('success', 'Successfully uploaded', `${categoryTitle} saved strictly for ${shed} only.`);
       setPreviewModal(null);
     } catch (err: any) {
       showToast('error', 'Files not uploaded', err?.message || 'Failed to commit extracted data for this shed.');
@@ -622,7 +629,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
   const uploadCategories = [
     { id: 'daily_report', title: 'Production Statement', icon: FileUp, color: 'text-emerald-500' },
-    { id: 'em_data', title: 'Machine EM Data', icon: FileCheck, color: 'text-blue-500' },
+    { id: 'machine_em', title: 'Machine EM Data', icon: FileCheck, color: 'text-blue-500' },
     { id: 'worker_master', title: 'Worker Master Update', icon: Contact, color: 'text-rose-500' },
   ];
 
@@ -1301,7 +1308,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
                 <button 
                   onClick={() => downloadTemplate(
-                    cat.id === 'daily_report' ? 'daily_report' : cat.id === 'em_data' ? 'em' : 'worker'
+                    cat.id === 'daily_report' ? 'daily_report' : cat.id === 'machine_em' ? 'em' : 'worker'
                   )}
                   className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-3.5 py-2 rounded-xl border border-emerald-200/80 transition-colors cursor-pointer shadow-2xs"
                   title={`Download sample template for ${cat.title}`}
@@ -1321,7 +1328,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
               <p className="text-sm text-stone-500 font-medium leading-relaxed flex-1 mb-6">
                 {cat.id === 'daily_report' 
                   ? 'Upload all sheds Daily Production Statement (Shed 1, Shed 2, Shed 3, KTTM) for telemetry, GPS, and production totals.' 
-                  : cat.id === 'em_data'
+                  : cat.id === 'machine_em'
                   ? 'Upload Machine EM (End Mending) Excel sheet to sync shift-wise EM values across frames.'
                   : 'Upload employee registry to sync names and ticket numbers.'}
               </p>
