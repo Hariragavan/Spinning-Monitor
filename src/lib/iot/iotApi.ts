@@ -52,10 +52,58 @@ function setStored<T>(key: string, value: T): void {
 export const IOT_REMOTE_API_BASE = '/api/iot';
 export const IOT_COMMON_API_URL = '/api/iot/common';
 
+const GET_CACHE_TTL_MS = 12000;
+const inFlightGetMap = new Map<string, Promise<any>>();
+const getCacheMap = new Map<string, { data: any; expiresAt: number }>();
+
+function normalizeGetCacheKey(url: string): string {
+  return url.replace(/([?&])_t=\d+(&?)/g, (_, sep, trail) => (trail ? sep : '')).replace(/[?&]$/, '');
+}
+
 async function fetchWithFallback<T>(url: string, init?: RequestInit, fallback?: T): Promise<T> {
+  const method = String(init?.method || 'GET').toUpperCase();
+  if (method !== 'GET') {
+    getCacheMap.clear();
+  } else if (typeof window !== 'undefined') {
+    const cacheKey = normalizeGetCacheKey(url);
+    const cached = getCacheMap.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    const existing = inFlightGetMap.get(cacheKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+
+    const reqPromise = (async () => {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 25000);
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          ...((init?.headers as Record<string, string>) || {})
+        };
+        const res = await fetch(url, { ...init, headers, signal: controller.signal, cache: 'no-store' });
+        clearTimeout(timeout);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        getCacheMap.set(cacheKey, { data, expiresAt: Date.now() + GET_CACHE_TTL_MS });
+        return data;
+      } catch (err) {
+        if (fallback !== undefined) return fallback;
+        throw err;
+      } finally {
+        inFlightGetMap.delete(cacheKey);
+      }
+    })();
+
+    inFlightGetMap.set(cacheKey, reqPromise);
+    return reqPromise as Promise<T>;
+  }
+
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), 25000);
     const headers: Record<string, string> = {
       Accept: 'application/json',
       ...((init?.headers as Record<string, string>) || {})

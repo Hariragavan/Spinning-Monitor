@@ -364,8 +364,8 @@ export async function fetchLiveRenderStream(
         const json = await res.json();
         const records = extractCommonRecords(json);
         if (records.length > 0) {
-          // Strictly await MongoDB persistence so Vercel does not terminate early
-          await persistLiveIotPayload(records);
+          // Persist in background so GET /api/iot/spinfo/overview responds immediately
+          void persistLiveIotPayload(records).catch(() => {});
           return records;
         }
       }

@@ -812,6 +812,7 @@ export default function Home() {
     // 2. 5-Minute Periodic Auto-Refresh (300,000 ms)
     const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
     const intervalTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (shouldPauseBackgroundSync()) return;
       refreshAllData({ silent: true, preserveDate: true });
     }, AUTO_REFRESH_INTERVAL_MS);
@@ -1161,21 +1162,29 @@ export default function Home() {
     return encodeURIComponent(text);
   };
 
+  const activeDailyReportRef = useRef<DailyReport | null>(null);
+  activeDailyReportRef.current = activeDailyReport;
+
   // Helper to update activeDailyReport whether it is dailyReport or in reportHistory
   const updateActiveReport = (updater: (prev: DailyReport) => DailyReport) => {
-    const currentActive = activeDailyReport;
+    const currentActive = activeDailyReportRef.current || activeDailyReport;
     if (!currentActive) return;
 
     const updated = updater(currentActive);
     const updatedShed = updated.shed || selectedShed || 'Shed 1';
     const updatedDate = updated.date;
 
+    // Update ref synchronously so rapid consecutive allocations (e.g. LH + RH / + Both) never use stale state
+    activeDailyReportRef.current = updated;
+
     // 1. Keep dailyReport state in sync immediately
     setDailyReport(updated);
 
     // 2. Always update or add into reportHistory for this date & shed
     setReportHistory(prev => {
-      const idx = prev.findIndex(r => r.date === updatedDate && (r.shed || 'Shed 1') === updatedShed);
+      const idx = prev.findIndex(
+        r => r.date === updatedDate && normalizeShed(r.shed || 'Shed 1') === normalizeShed(updatedShed)
+      );
       if (idx >= 0) {
         const next = [...prev];
         next[idx] = updated;

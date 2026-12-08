@@ -1,5 +1,36 @@
 import { DailyReport, Sider, IncentiveRule, CountConversion, SystemSettings, MachineEmData, FrozenMonthRecord, MachineMasterItem, User } from '@/types';
 
+const API_GET_CACHE_TTL_MS = 12000;
+const apiInFlightMap = new Map<string, Promise<any>>();
+const apiCacheMap = new Map<string, { data: any; expiresAt: number }>();
+
+function dedupedGetJson(url: string, fetchOptions: RequestInit, fallback: any) {
+  if (typeof window === 'undefined') {
+    return fetch(url, fetchOptions).then(r => r.json()).catch(() => fallback);
+  }
+  const key = url.replace(/([?&])_t=\d+(&?)/g, (_, sep, trail) => (trail ? sep : '')).replace(/[?&]$/, '');
+  const cached = apiCacheMap.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return Promise.resolve(cached.data);
+  }
+  const existing = apiInFlightMap.get(key);
+  if (existing) {
+    return existing;
+  }
+  const promise = fetch(url, fetchOptions)
+    .then(r => r.json())
+    .then(data => {
+      apiCacheMap.set(key, { data, expiresAt: Date.now() + API_GET_CACHE_TTL_MS });
+      return data;
+    })
+    .catch(() => fallback)
+    .finally(() => {
+      apiInFlightMap.delete(key);
+    });
+  apiInFlightMap.set(key, promise);
+  return promise;
+}
+
 export const apiClient = {
   async fetchInitialData(shed?: string) {
     const shedQuery = shed ? `?shed=${encodeURIComponent(shed)}` : '';
@@ -8,16 +39,16 @@ export const apiClient = {
     const fetchOptions: RequestInit = { cache: 'no-store' };
 
     const [reportRes, historyRes, workersRes, machinesRes, rulesRes, countsRes, settingsRes, emRes, frozenRes, usersRes] = await Promise.all([
-      fetch(addTs(`/api/reports${shedQuery}`), fetchOptions).then(r => r.json()).catch(() => ({ data: null })),
-      fetch(addTs(`/api/reports/history${shedQuery}`), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
-      fetch(addTs('/api/workers'), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
-      fetch(addTs('/api/machines'), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
-      fetch(addTs('/api/rules'), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
-      fetch(addTs('/api/counts'), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
-      fetch(addTs('/api/settings'), fetchOptions).then(r => r.json()).catch(() => ({ data: null })),
-      fetch(addTs('/api/machine-em'), fetchOptions).then(r => r.json()).catch(() => ({ data: {} })),
-      fetch(addTs('/api/frozen-months'), fetchOptions).then(r => r.json()).catch(() => ({ data: {} })),
-      fetch(addTs('/api/users'), fetchOptions).then(r => r.json()).catch(() => ({ data: [] })),
+      dedupedGetJson(addTs(`/api/reports${shedQuery}`), fetchOptions, { data: null }),
+      dedupedGetJson(addTs(`/api/reports/history${shedQuery}`), fetchOptions, { data: [] }),
+      dedupedGetJson(addTs('/api/workers'), fetchOptions, { data: [] }),
+      dedupedGetJson(addTs('/api/machines'), fetchOptions, { data: [] }),
+      dedupedGetJson(addTs('/api/rules'), fetchOptions, { data: [] }),
+      dedupedGetJson(addTs('/api/counts'), fetchOptions, { data: [] }),
+      dedupedGetJson(addTs('/api/settings'), fetchOptions, { data: null }),
+      dedupedGetJson(addTs('/api/machine-em'), fetchOptions, { data: {} }),
+      dedupedGetJson(addTs('/api/frozen-months'), fetchOptions, { data: {} }),
+      dedupedGetJson(addTs('/api/users'), fetchOptions, { data: [] }),
     ]);
 
     return {

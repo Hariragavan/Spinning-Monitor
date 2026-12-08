@@ -192,6 +192,7 @@ export const IotMachineDashboard: React.FC<IotMachineDashboardProps> = ({ select
 
     let isMounted = true;
     const statusInterval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       try {
         const res = await iotApi.getLightweightMachineStatus();
         if (isMounted && res && res.success && Array.isArray(res.machines) && res.machines.length > 0) {
@@ -239,6 +240,7 @@ export const IotMachineDashboard: React.FC<IotMachineDashboardProps> = ({ select
   // 2. Periodic 5-Minute Full Refresh & EM Sync (refreshes all charts/KPIs once every 5 minutes)
   useEffect(() => {
     const fullRefreshInterval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadOverview(false);
       try {
         await iotApi.syncIotEm();

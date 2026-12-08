@@ -176,17 +176,15 @@ function computeComponentScores(
   roundsDone: number,
   expectedPerOp: number,
   avgGap: number,
-  avgEm: number,
+  _avgEm: number,
   cfg: ShiftTargetsConfig
 ) {
   const roundsPart = expectedPerOp > 0 ? Math.min(100, (roundsDone / expectedPerOp) * 100) : 100;
   const gapPart = avgGap > 0 ? Math.min(100, (cfg.targetGapMin / avgGap) * 100) : 100;
-  const emPart = avgEm > 0 ? Math.min(100, (cfg.targetEmMin / avgEm) * 100) : 100;
-  const total = Math.round(0.4 * roundsPart + 0.3 * gapPart + 0.3 * emPart);
+  const total = Math.round(0.5 * roundsPart + 0.5 * gapPart);
   return {
     roundsPart: Math.round(roundsPart),
     gapPart: Math.round(gapPart),
-    emPart: Math.round(emPart),
     total
   };
 }
@@ -353,6 +351,27 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       const safeSettings = stRes?.data || stRes;
       if (safeSettings) setSettings(safeSettings);
       if (ovRes?.machines?.length) {
+        const hasHourlyProd = ovRes.machines.some((m: any) => Array.isArray(m.hourWiseProduction) && m.hourWiseProduction.length > 0);
+        if (!hasHourlyProd && targetDate === todayStr) {
+          try {
+            const cRes = await fetch(`/api/iot/common?limit=5&_t=${Date.now()}`);
+            if (cRes.ok) {
+              const cJson = await cRes.json();
+              const rec = Array.isArray(cJson) ? cJson[0] : cJson.data?.[0] || cJson.data;
+              if (rec?.machines?.length) {
+                const hpMap = new Map<string, any[]>();
+                rec.machines.forEach((rm: any) => {
+                  const id = String(rm.machine || rm.machineId || '').toUpperCase();
+                  if (id && Array.isArray(rm.hourWiseProduction)) hpMap.set(id, rm.hourWiseProduction);
+                });
+                ovRes.machines = ovRes.machines.map((m: any) => {
+                  const id = String(m.machine || m.machineId || '').toUpperCase();
+                  return { ...m, hourWiseProduction: m.hourWiseProduction?.length ? m.hourWiseProduction : (hpMap.get(id) || []) };
+                });
+              }
+            }
+          } catch (_) {}
+        }
         setOverview(ovRes);
       } else if (targetDate === todayStr) {
         try {
@@ -509,6 +528,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     const isTodayView = selectedDate === todayStr;
     const AUTO_REFRESH_INTERVAL_MS = isTodayView ? 45 * 1000 : 5 * 60 * 1000;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       refreshRef.current(false);
     }, AUTO_REFRESH_INTERVAL_MS);
     return () => clearInterval(timer);
@@ -1030,13 +1050,18 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
 
       const isIdleWarning = shiftTimeline.isLiveShift && computedIdleMins > effectiveTargets.idleLimitMin;
 
-      const { total: score } = computeComponentScores(
-        totalRounds,
-        expectedPerOp,
-        avgGap,
-        emAvg,
-        effectiveTargets
-      );
+      // Original backend Performance Score: 100% minus idle% (gaps > 5 min / shift duration)
+      const perfValues = list
+        .map(m => ({ perf: m.performancePercent, weight: Math.max(1, m.roundsCompleted ?? m.rounds ?? 0) }))
+        .filter(x => typeof x.perf === 'number' && !isNaN(x.perf));
+      let score: number;
+      if (perfValues.length > 0) {
+        const wSum = perfValues.reduce((s, x) => s + x.weight, 0);
+        score = Math.round(perfValues.reduce((s, x) => s + (x.perf || 0) * x.weight, 0) / wSum);
+      } else {
+        const idlePct = (maxReportedIdle / Math.max(1, shiftTimeline.elapsedMinutes)) * 100;
+        score = Math.max(0, Math.min(100, Math.round(100 - idlePct)));
+      }
 
       const sortedFrames = Array.from(frameSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
@@ -1168,13 +1193,22 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     const doffingCount = floorMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'DOFF').length;
     const stoppedCount = floorMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'STOP').length;
 
-    const scoreParts = computeComponentScores(
+    const compParts = computeComponentScores(
       opCount > 0 ? totalRounds / opCount : 0,
       expectedPerOp,
       avgGap,
       avgEmBoth,
       effectiveTargets
     );
+    const avgOperatorScore = opCount > 0 ? Math.round(ops.reduce((s, o) => s + o.score, 0) / opCount) : 0;
+    const avgIdleMins = opCount > 0 ? Math.round(ops.reduce((s, o) => s + o.idleMins, 0) / opCount) : 0;
+    const idlePct = Math.max(0, Math.min(100, 100 - avgOperatorScore));
+    const scoreParts = {
+      ...compParts,
+      total: avgOperatorScore,
+      avgIdleMins,
+      idlePct
+    };
 
     return {
       opCount,
@@ -1220,73 +1254,47 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
   const totalAssignedTarget = shiftSummary.prodTargetKg;
   const avgAssignedYield = shiftSummary.prodPct || 100;
 
-  // Alerts for "NEEDS ATTENTION" panel
+  // Alerts for "NEEDS ATTENTION" panel: operators only (no machines) — show operator name, missed next tap, and last tap time
   const attentionAlerts = useMemo(() => {
     const items: Array<{ tone: 'error' | 'warning'; title: string; detail: string }> = [];
 
-    filteredOperators.forEach(op => {
-      if (op.isIdleWarning) {
-        items.push({
-          tone: 'error',
-          title: `${op.displayName} has not tapped for ${op.idleMins} min`,
-          detail: `Idle limit is ${effectiveTargets.idleLimitMin} min · last tap ${op.lastTapStr}`
-        });
-      }
-    });
+    const idleOperators = [...filteredOperators]
+      .filter(op => op.isIdleWarning || (shiftTimeline.isLiveShift && op.totalRounds === 0))
+      .sort((a, b) => b.idleMins - a.idleMins);
 
-    const highEmOps = [...filteredOperators]
-      .filter(op => Math.max(op.emL, op.emR) > effectiveTargets.targetEmMin)
-      .sort((a, b) => Math.max(b.emL, b.emR) - Math.max(a.emL, a.emR))
-      .slice(0, 2);
-
-    highEmOps.forEach(op => {
-      const worstSide = op.emR >= op.emL ? 'RH' : 'LH';
-      const worstVal = Math.max(op.emL, op.emR).toFixed(1);
+    idleOperators.forEach(op => {
       items.push({
-        tone: 'warning',
-        title: `${op.displayName} ${worstSide} end-mending ${worstVal} min`,
-        detail: `Target is ${effectiveTargets.targetEmMin.toFixed(1)} min`
+        tone: 'error',
+        title: `${op.displayName} (${op.employeeId}) has not tapped next tap`,
+        detail:
+          op.lastTapMs > 0
+            ? `No tap for ${op.idleMins} min (limit ${effectiveTargets.idleLimitMin} min) · Last tap at ${op.lastTapStr}`
+            : `No tap recorded yet this shift · Limit ${effectiveTargets.idleLimitMin} min`
       });
     });
 
-    // Stopped frames belonging to filtered operators
-    const rfToOwner = new Map<string, string>();
-    filteredOperators.forEach(op => {
-      op.frames.forEach(f => rfToOwner.set(f.toUpperCase(), op.displayName));
-    });
-
-    const stoppedFrames = (overview?.machines || []).filter((m: any) => {
-      const rf = String(m.machine || m.machineId || '').toUpperCase();
-      return String(m.runStatus || '').toUpperCase() === 'STOP' && (rfToOwner.size === 0 || rfToOwner.has(rf));
-    });
-
-    stoppedFrames.slice(0, 2).forEach((m: any) => {
-      const rf = String(m.machine || m.machineId || '').toUpperCase();
-      const owner = rfToOwner.get(rf);
-      items.push({
-        tone: 'warning',
-        title: `${rf} is stopped`,
-        detail: owner ? `Frame in ${owner} section · Speed 0 rpm` : `Speed 0 rpm · Check machine status`
-      });
-    });
-
-    return items.slice(0, 5);
-  }, [filteredOperators, effectiveTargets, overview?.machines]);
+    return items.slice(0, 6);
+  }, [filteredOperators, effectiveTargets.idleLimitMin, shiftTimeline.isLiveShift]);
 
   // Hour-by-Hour (H1..H8) Aggregated Matrix
   const hourlyMatrix = useMemo(() => {
     const activeRfSet = new Set<string>();
     filteredOperators.forEach(op => op.frames.forEach(rf => activeRfSet.add(rf.toUpperCase())));
 
-    const uniqueBreakRfs = Array.from(activeRfSet);
-    const liveMachines = (overview?.machines || []).filter((m: any) => {
+    const mappedBreakRfs = Array.from(activeRfSet).filter(rf => Boolean(breakTelemetry[rf]));
+    const uniqueBreakRfs = mappedBreakRfs.length > 0 ? mappedBreakRfs : Object.keys(breakTelemetry);
+
+    const allOverviewMachines = overview?.machines || [];
+    const matchedMachines = allOverviewMachines.filter((m: any) => {
       if (activeRfSet.size === 0) return true;
       const rf = String(m.machine || m.machineId || '').toUpperCase();
       return activeRfSet.has(rf);
     });
+    const liveMachines = matchedMachines.length > 0 ? matchedMachines : allOverviewMachines;
 
-    // Compute per-clock-hour rounds across filteredOperators
+    // Compute per-clock-hour and per-shift-hour-index rounds across filteredOperators
     const clockRounds = new Map<number, number>();
+    const shiftIdxRounds = new Map<number, number>();
     filteredOperators.forEach(op => {
       op.subMetrics.forEach(m => {
         if (m.taps && m.taps.length > 0) {
@@ -1298,11 +1306,15 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
             }
           });
         } else if (m.hourly && m.hourly.length > 0) {
-          m.hourly.forEach(h => {
+          m.hourly.forEach((h, hIdx) => {
             const ms = Date.parse(h.hour);
             if (!isNaN(ms)) {
               const hr = getIstClockHour(getIstHourStartMs(ms));
               clockRounds.set(hr, (clockRounds.get(hr) || 0) + (h.rounds || 0));
+            } else {
+              const numMatch = String(h.hour || '').match(/\d+/);
+              const idx1 = numMatch ? Number(numMatch[0]) : hIdx + 1;
+              shiftIdxRounds.set(idx1, (shiftIdxRounds.get(idx1) || 0) + (h.rounds || 0));
             }
           });
         }
@@ -1325,8 +1337,24 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       });
     });
 
+    // Fallback production rows grouped by IST clock hour if hourWiseProduction isn't populated
+    const clockProdRows = new Map<number, number>();
+    productionRows.forEach(pr => {
+      const ms = pr.enteredAt ? Date.parse(pr.enteredAt) : NaN;
+      if (!isNaN(ms)) {
+        const hr = getIstClockHour(getIstHourStartMs(ms));
+        clockProdRows.set(hr, (clockProdRows.get(hr) || 0) + (Number(pr.productionOutput) || 0));
+      }
+    });
+
+    const liveDoffCount = liveMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'DOFF').length;
+    const liveStopCount = liveMachines.filter((m: any) => String(m.runStatus || '').toUpperCase() === 'STOP').length;
+
     return shiftTimeline.hours.map((hInfo, idx) => {
-      const roundsVal = hInfo.isPending ? null : clockRounds.get(hInfo.clockHour) ?? 0;
+      const shiftHrNumber = idx + 1;
+      const roundsVal = hInfo.isPending
+        ? null
+        : (clockRounds.get(hInfo.clockHour) ?? 0) + (shiftIdxRounds.get(shiftHrNumber) ?? 0);
       const telBucket = clockTel.get(hInfo.clockHour);
       const emLVal = hInfo.isPending
         ? null
@@ -1341,14 +1369,32 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
       const brkLVal = hInfo.isPending ? null : telBucket?.brkL ?? 0;
       const brkRVal = hInfo.isPending ? null : telBucket?.brkR ?? 0;
 
-      // hourWiseProduction uses 1-based shift hour (1..8)
-      const shiftHrNumber = idx + 1;
       let prodSum = 0;
+      let zeroProdMachines = 0;
       liveMachines.forEach((m: any) => {
         const hp = (m.hourWiseProduction || []).find((x: any) => Number(x.hour) === shiftHrNumber);
-        if (hp) prodSum += Number(hp.production || 0);
+        const val = hp ? Number(hp.production || 0) : 0;
+        prodSum += val;
+        if (hp && val <= 0) zeroProdMachines++;
       });
+      if (prodSum === 0 && clockProdRows.has(hInfo.clockHour)) {
+        prodSum = clockProdRows.get(hInfo.clockHour) || 0;
+      }
       const prodVal = hInfo.isPending ? null : Math.round(prodSum);
+
+      let statusNote = '—';
+      if (!hInfo.isPending) {
+        if (hInfo.isLiveHour) {
+          const parts: string[] = [];
+          if (liveDoffCount > 0) parts.push(`${liveDoffCount} doff`);
+          if (liveStopCount > 0) parts.push(`${liveStopCount} stop`);
+          statusNote = parts.length > 0 ? parts.join(' · ') : 'All running';
+        } else if (zeroProdMachines > 0) {
+          statusNote = `${zeroProdMachines} stop/idle`;
+        } else if (prodVal && prodVal > 0) {
+          statusNote = 'Running';
+        }
+      }
 
       return {
         ...hInfo,
@@ -1357,10 +1403,12 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         emR: emRVal,
         brkL: brkLVal,
         brkR: brkRVal,
-        prod: prodVal
+        prod: prodVal,
+        hasDoffOrStop: hInfo.isLiveHour ? (liveDoffCount > 0 || liveStopCount > 0) : zeroProdMachines > 0,
+        statusNote
       };
     });
-  }, [filteredOperators, overview?.machines, breakTelemetry, shiftTimeline.hours]);
+  }, [filteredOperators, overview?.machines, breakTelemetry, shiftTimeline.hours, productionRows]);
 
   // Tap Details Modal Target (supports combined consolidated operator OR single metric)
   const [tapModalOperator, setTapModalOperator] = useState<ConsolidatedOperatorRow | null>(null);
@@ -1884,7 +1932,7 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               <div>
                 <div className="flex justify-between text-slate-500 font-medium">
                   <span>Rounds</span>
-                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.roundsPart}</span>
+                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.totalRounds}</span>
                 </div>
                 <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
                   <div className="h-full bg-blue-600 rounded-full" style={{ width: `${shiftSummary.scoreParts.roundsPart}%` }} />
@@ -1892,20 +1940,11 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               </div>
               <div>
                 <div className="flex justify-between text-slate-500 font-medium">
-                  <span>Round gap</span>
-                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.gapPart}</span>
+                  <span>Idle time</span>
+                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.avgIdleMins} min</span>
                 </div>
                 <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
-                  <div className="h-full bg-amber-500 rounded-full" style={{ width: `${shiftSummary.scoreParts.gapPart}%` }} />
-                </div>
-              </div>
-              <div>
-                <div className="flex justify-between text-slate-500 font-medium">
-                  <span>EM speed</span>
-                  <span className="font-bold text-slate-900 num-tabular">{shiftSummary.scoreParts.emPart}</span>
-                </div>
-                <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden mt-0.5">
-                  <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${shiftSummary.scoreParts.emPart}%` }} />
+                  <div className="h-full bg-amber-500 rounded-full" style={{ width: `${shiftSummary.scoreParts.idlePct}%` }} />
                 </div>
               </div>
             </div>
@@ -2211,15 +2250,12 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               HOW THE SCORE IS MADE
             </div>
             <p className="text-sm font-extrabold text-slate-900">
-              Score = 40% Rounds + 30% Round gap + 30% EM speed
+              Score = 100% − Idle %
             </p>
             <ul className="text-xs text-slate-600 space-y-1.5 font-medium leading-relaxed">
-              <li>
-                Rounds = done ÷ expected by now ({effectiveTargets.roundsPerHr}/hr/operator)
-              </li>
-              <li>Round gap = target {effectiveTargets.targetGapMin} min ÷ actual</li>
-              <li>EM speed = target {effectiveTargets.targetEmMin.toFixed(1)} min ÷ actual</li>
-              <li>Each part is capped at 100. Targets are set in Shift Targets.</li>
+              <li>Every tap gap &gt; 5 min adds excess minutes (gap − 5) to Idle Minutes</li>
+              <li>Idle % = (Idle Minutes ÷ Shift Duration) × 100</li>
+              <li>Clamped 0–100. Goal score is {effectiveTargets.goalScore}.</li>
             </ul>
           </div>
         </div>
@@ -2361,6 +2397,25 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
                 ))}
                 <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
                   {shiftSummary.prodKg.toLocaleString()}
+                </td>
+              </tr>
+
+              <tr className="hover:bg-slate-50/70">
+                <td className="py-2.5 px-4 font-bold text-slate-900 whitespace-nowrap">Doffing / Stopped</td>
+                {hourlyMatrix.map(h => (
+                  <td
+                    key={h.code}
+                    className={`py-2.5 px-3 text-center num-tabular text-xs ${
+                      h.hasDoffOrStop
+                        ? 'font-bold text-amber-700 bg-amber-50/50'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {h.statusNote}
+                  </td>
+                ))}
+                <td className="py-2.5 px-4 text-right font-extrabold text-slate-900 num-tabular">
+                  {shiftSummary.doffingCount} doff · {shiftSummary.stoppedCount} stop
                 </td>
               </tr>
             </tbody>
