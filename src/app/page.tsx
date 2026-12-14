@@ -817,11 +817,11 @@ export default function Home() {
       refreshAllData({ silent: true, preserveDate: true });
     }, AUTO_REFRESH_INTERVAL_MS);
 
-    // 3. Fast-refresh on window focus / tab visibility change (unless paused on manual date or Allocation)
+    // 3. Refresh on window focus / tab visibility change only if > 5 minutes stale (prevents 10-request storms)
     const handleFocusOrVisible = () => {
       if (shouldPauseBackgroundSync()) return;
       const now = Date.now();
-      if (now - lastRefreshTimeRef.current > 20000) {
+      if (now - lastRefreshTimeRef.current > 5 * 60 * 1000) {
         refreshAllData({ silent: true, preserveDate: true });
       }
     };
@@ -3363,7 +3363,13 @@ export default function Home() {
 
               {/* TV Chapters and Sub-Pages Timing Cards */}
               <div className="space-y-4">
-                {TV_MAIN_PAGES.map((chapter) => {
+                {TV_MAIN_PAGES.filter(chapter => {
+                  const isKttmTv = (settingsTvShed || '').trim().toUpperCase() === 'KTTM';
+                  if (!isKttmTv && (chapter.id === 'main-ai-coner' || chapter.id === 'main-maintenance')) {
+                    return false;
+                  }
+                  return true;
+                }).map((chapter) => {
                   const ChapterIcon = chapter.icon;
                   
                   // Compute total duration for this chapter in this shed
@@ -4015,6 +4021,7 @@ export default function Home() {
           <Sidebar
             activeTab={activeTab}
             setActiveTab={setActiveTab}
+            selectedShed={selectedShed}
             onTvMode={() => {
               setIsTvMode(true);
               try {

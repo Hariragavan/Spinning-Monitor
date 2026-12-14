@@ -21,24 +21,29 @@ export async function GET(req: Request) {
     // Drop legacy redundant machine_em collection on Atlas if it exists
     db.collection('machine_em').drop().catch(() => {});
 
-    // Auto-sync mapped IoT EM across all shifts (1, 2, 3) from Railway
-    // Throttled to at most once every 15 seconds unless force=true is requested
+    // Auto-sync mapped IoT EM across all shifts (1, 2, 3) from Railway:
+    // Only block when force=true; otherwise trigger non-blocking background refresh (throttled to 60s)
+    // so GET /api/machine-em responds immediately from MongoDB iot_em.
     const now = Date.now();
-    if (force || (now - lastRailwaySyncTime >= 15000)) {
+    if (force) {
       lastRailwaySyncTime = now;
       try {
         await fetchAndSyncAllShiftsFromRailway(date);
       } catch (syncErr) {
         console.warn('Auto-sync all shifts from Railway warning:', syncErr);
       }
+    } else if (now - lastRailwaySyncTime >= 60000) {
+      lastRailwaySyncTime = now;
+      fetchAndSyncAllShiftsFromRailway(date).catch((syncErr) => {
+        console.warn('Background auto-sync all shifts warning:', syncErr);
+      });
     }
 
     // Direct read from single canonical table iot_em
     const data = await getMappedMachineEmFromIotEm(undefined, date);
-    const details = (data as any)._details || {};
 
     return NextResponse.json(
-      { success: true, data, details },
+      { success: true, data },
       {
         headers: {
           'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',

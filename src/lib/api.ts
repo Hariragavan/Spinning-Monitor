@@ -1,6 +1,6 @@
 import { DailyReport, Sider, IncentiveRule, CountConversion, SystemSettings, MachineEmData, FrozenMonthRecord, MachineMasterItem, User } from '@/types';
 
-const API_GET_CACHE_TTL_MS = 12000;
+const API_GET_CACHE_TTL_MS = 45000;
 const apiInFlightMap = new Map<string, Promise<any>>();
 const apiCacheMap = new Map<string, { data: any; expiresAt: number }>();
 
