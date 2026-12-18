@@ -13,19 +13,55 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
 
   const d = new Date();
   const todayStr = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-  
-  // Check if grid contains a standard vertical table (Machine | Shift I | Shift II | Shift III)
-  const vertical = extractEmbeddedMachineEm(rows, todayStr);
-  if (vertical && vertical.emData) {
-    const hasAny = Object.values(vertical.emData).some(m => Object.keys(m).length > 0);
-    if (hasAny) return vertical.emData;
+
+  // Find the Date row dynamically (supports blank rows above Date: in Excel)
+  let dateRowIdx = 0;
+  let bestDateCount = 0;
+  for (let r = 0; r < Math.min(10, rows.length); r++) {
+    const candidate = rows[r] || [];
+    let cnt = 0;
+    for (const c of candidate) {
+      if (c !== undefined && c !== null && String(c).trim() !== '') {
+        const s = String(c).replace(/date\s*[:\s]*/i, '').trim();
+        if (/\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{2,4}/.test(s) || c instanceof Date || (typeof c === 'number' && c > 20000)) {
+          cnt++;
+        }
+      }
+    }
+    if (cnt > bestDateCount) {
+      bestDateCount = cnt;
+      dateRowIdx = r;
+    }
+  }
+
+  // Only use vertical single-date extractor when there is at most 1 date column (and resolve its Date: cell, not blindly todayStr)
+  if (bestDateCount <= 1) {
+    let explicitDate = todayStr;
+    for (let r = 0; r < Math.min(6, rows.length); r++) {
+      for (let c = 0; c < Math.min(4, (rows[r] || []).length); c++) {
+        const cell = rows[r][c];
+        if (cell === undefined || cell === null) continue;
+        const raw = String(cell).replace(/date\s*[:\s]*/i, '').trim();
+        const m = raw.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
+        if (m) {
+          const yr = m[3].length === 2 ? `20${m[3]}` : m[3];
+          explicitDate = `${m[1].padStart(2, '0')}/${m[2].padStart(2, '0')}/${yr}`;
+          break;
+        }
+      }
+    }
+    const vertical = extractEmbeddedMachineEm(rows, explicitDate);
+    if (vertical && vertical.emData) {
+      const hasAny = Object.values(vertical.emData).some(m => Object.keys(m).length > 0);
+      if (hasAny) return vertical.emData;
+    }
   }
   
-  if (rows.length < 3) return result;
+  if (rows.length < dateRowIdx + 3) return result;
 
-  const row0 = rows[0] || [];
-  const row1 = rows[1] || [];
-  const row2 = rows[2] || [];
+  const row0 = rows[dateRowIdx] || [];
+  const row1 = rows[dateRowIdx + 1] || [];
+  const row2 = rows[dateRowIdx + 2] || [];
   
   // Dynamic date format detector: detect MM/DD vs DD/MM based on row0 cells
   let detectedFormat: 'DD/MM' | 'MM/DD' = 'DD/MM';

@@ -71,7 +71,13 @@ export async function POST(req: Request) {
 
     // Save cell edits directly into iot_em (machine-by-machine, shift-by-shift, date-wise)
     Object.keys(incomingData || {}).forEach(dateStr => {
-      const month = dateStr.slice(0, 7);
+      const dmMatch = dateStr.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})$/);
+      const ymMatch = dateStr.match(/^(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})$/);
+      const month = ymMatch
+        ? `${ymMatch[1]}-${ymMatch[2].padStart(2, '0')}`
+        : dmMatch
+        ? `${dmMatch[3]}-${dmMatch[2].padStart(2, '0')}`
+        : dateStr.slice(0, 7);
       const machineMap = incomingData[dateStr] || {};
       Object.keys(machineMap).forEach(mStr => {
         const shiftMap = machineMap[mStr] || {};

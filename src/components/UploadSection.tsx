@@ -206,26 +206,19 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       ];
       filename = 'Incentive_Template.xlsx';
     } else if (type === 'em') {
-      const today = new Date().toLocaleDateString('en-GB');
+      const now = new Date();
+      const d1 = `${String(now.getDate()).padStart(2, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${now.getFullYear()}`;
+      const nextDay = new Date(now.getTime() + 86400000);
+      const d2 = `${String(nextDay.getDate()).padStart(2, '0')}-${String(nextDay.getMonth() + 1).padStart(2, '0')}-${nextDay.getFullYear()}`;
+      const sampleMachines = targetShed === 'KTTM'
+        ? ['K01', 'K02', 'K03', 'K04', 'K05', 'K06']
+        : ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-05', 'RF-06'];
+
       data = [
-        ['Date:', today, '', ''],
-        ['', '', '', ''],
-        ['Machine', 'Shift I', 'Shift II', 'Shift III'],
-        ['SP029', 2.5, 1.8, 2.0],
-        ['SP032', 3.8, 3.0, 3.8],
-        ['SP033', 3.0, 3.0, 3.8],
-        ['SP034', 3.2, 2.8, 3.1],
-        ['SP035', 4.9, 3.8, 3.6],
-        ['SP036', 2.3, 3.3, 3.1],
-        ['SP037', 3.0, 2.9, 3.0],
-        ['SP038', 3.1, 3.0, 3.2],
-        ['SP025', 2.8, 2.5, 2.7],
-        ['SP026', 3.5, 3.1, 3.4],
-        ['SP027', 3.2, 2.9, 3.0],
-        ['SP030', 3.4, 3.2, 3.3],
-        ['SP031', 3.3, 3.0, 3.2],
-        ['SP056', 3.1, 2.8, 3.0],
-        ['Grand Tot', 3.3, 3.0, 3.2]
+        ['Date:', d1, '', '', d2, '', ''],
+        ['Machine', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III'],
+        ...sampleMachines.map(m => [m, '', '', '', '', '', '']),
+        ['Grand Total', '', '', '', '', '', '']
       ];
       filename = 'Machine_EM_Template.xlsx';
     } else {
@@ -291,7 +284,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
           throw new Error("No valid Machine EM data found. Please ensure the Excel format matches the template.");
         }
         
-        const detectedDate = Object.keys(emData)[0] || `${selectedDate.split('-')[2]}/${selectedDate.split('-')[1]}/${selectedDate.split('-')[0]}`;
+        const detectedDates = Object.keys(emData);
+        const detectedDate = detectedDates.length > 0
+          ? detectedDates.join(', ')
+          : `${selectedDate.split('-')[2]}/${selectedDate.split('-')[1]}/${selectedDate.split('-')[0]}`;
 
         setPreviewModal({
           category: 'machine_em',
@@ -865,8 +861,8 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             <span className="text-sm font-black text-stone-800 font-mono">{totalPoints} Values</span>
           </div>
           <div className="bg-white p-2.5 rounded-xl border border-stone-200">
-            <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Average EM%</span>
-            <span className="text-sm font-black text-stone-800 font-mono">{avgEm.toFixed(1)}%</span>
+            <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Average EM</span>
+            <span className="text-sm font-black text-stone-800 font-mono">{Number(avgEm.toFixed(2))}</span>
           </div>
           <div className="bg-white p-2.5 rounded-xl border border-stone-200">
             <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Dates In File</span>
@@ -1122,59 +1118,79 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       );
     }
 
-    // 4. Machine EM Update
+    // 4. Machine EM Update (grouped date by date, exact unrounded EM values without %)
     if (modal.category === 'machine_em' && modal.emData) {
+      const sortedDates = Object.keys(modal.emData).sort((a, b) => {
+        const pa = parseUniversalDateParts(a);
+        const pb = parseUniversalDateParts(b);
+        if (pa && pb) {
+          return new Date(pa.year, pa.month - 1, pa.day).getTime() - new Date(pb.year, pb.month - 1, pb.day).getTime();
+        }
+        return a.localeCompare(b);
+      });
+
       const emRows: { date: string; machine: string; s1: number | null; s2: number | null; s3: number | null; avg: number | null }[] = [];
-      Object.entries(modal.emData).forEach(([dStr, machines]) => {
-        Object.entries(machines).forEach(([mName, shifts]) => {
-          const s1 = shifts['1'] !== undefined ? shifts['1'] : null;
-          const s2 = shifts['2'] !== undefined ? shifts['2'] : null;
-          const s3 = shifts['3'] !== undefined ? shifts['3'] : null;
-          const vals = [s1, s2, s3].filter((v): v is number => v !== null);
-          const avg = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
-          emRows.push({ date: dStr, machine: mName, s1, s2, s3, avg });
-        });
+      sortedDates.forEach(dStr => {
+        const machines = modal.emData![dStr] || {};
+        Object.entries(machines)
+          .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+          .forEach(([mName, shifts]) => {
+            const s1 = shifts['1'] !== undefined ? shifts['1'] : null;
+            const s2 = shifts['2'] !== undefined ? shifts['2'] : null;
+            const s3 = shifts['3'] !== undefined ? shifts['3'] : null;
+            const vals = [s1, s2, s3].filter((v): v is number => v !== null);
+            const avg = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+            emRows.push({ date: dStr, machine: mName, s1, s2, s3, avg });
+          });
       });
 
       return (
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="bg-stone-100/90 text-stone-600 font-black text-[10px] uppercase tracking-wider sticky top-0 z-10 border-b border-stone-200">
-              <th className="py-2.5 px-4">#</th>
-              <th className="py-2.5 px-4">Date</th>
-              <th className="py-2.5 px-4">Machine</th>
-              <th className="py-2.5 px-4 text-right">Shift 1 EM%</th>
-              <th className="py-2.5 px-4 text-right">Shift 2 EM%</th>
-              <th className="py-2.5 px-4 text-right">Shift 3 EM%</th>
-              <th className="py-2.5 px-4 text-right font-black text-blue-700">Machine Avg EM%</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-stone-100">
-            {emRows.map((r, idx) => (
-              <tr key={idx} className="hover:bg-blue-50/40 transition-colors font-medium">
-                <td className="py-2 px-4 text-stone-400 font-mono">{idx + 1}</td>
-                <td className="py-2 px-4 font-bold text-stone-800">{r.date}</td>
-                <td className="py-2 px-4 font-black text-stone-900">{r.machine}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s1 !== null ? `${r.s1.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s2 !== null ? `${r.s2.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s3 !== null ? `${r.s3.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono font-black text-blue-600">
-                  {r.avg !== null ? `${r.avg.toFixed(1)}%` : '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot className="sticky bottom-0 bg-stone-900 text-white font-black text-xs z-10">
-            <tr>
-              <td className="py-2.5 px-4 uppercase tracking-wider" colSpan={6}>
-                Total Rows ({emRows.length} M/C records)
-              </td>
-              <td className="py-2.5 px-4 text-right font-mono text-blue-300">
-                {emRows.length > 0 ? (emRows.reduce((sum, r) => sum + (r.avg || 0), 0) / emRows.length).toFixed(1) + '%' : '—'}
-              </td>
-            </tr>
-          </tfoot>
-        </table>
+        <div className="space-y-5 p-3">
+          {sortedDates.map(dStr => {
+            const dateRows = emRows.filter(r => r.date === dStr);
+            const dateAvg = dateRows.length > 0
+              ? Number((dateRows.reduce((sum, r) => sum + (r.avg || 0), 0) / dateRows.length).toFixed(2))
+              : null;
+            return (
+              <div key={dStr} className="border border-stone-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+                <div className="bg-blue-50/80 border-b border-blue-200 px-4 py-2 flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-blue-900">
+                    Date: {dStr}
+                  </span>
+                  <span className="text-[11px] font-bold text-blue-700 font-mono">
+                    {dateRows.length} Machines · Avg EM: {dateAvg !== null ? dateAvg : '—'}
+                  </span>
+                </div>
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-stone-100/90 text-stone-600 font-black text-[10px] uppercase tracking-wider border-b border-stone-200">
+                      <th className="py-2 px-4">#</th>
+                      <th className="py-2 px-4">Machine</th>
+                      <th className="py-2 px-4 text-right">Shift 1 EM</th>
+                      <th className="py-2 px-4 text-right">Shift 2 EM</th>
+                      <th className="py-2 px-4 text-right">Shift 3 EM</th>
+                      <th className="py-2 px-4 text-right font-black text-blue-700">Machine Avg EM</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {dateRows.map((r, idx) => (
+                      <tr key={`${dStr}-${r.machine}-${idx}`} className="hover:bg-blue-50/40 transition-colors font-medium">
+                        <td className="py-2 px-4 text-stone-400 font-mono">{idx + 1}</td>
+                        <td className="py-2 px-4 font-black text-stone-900">{r.machine}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s1 !== null ? r.s1 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s2 !== null ? r.s2 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s3 !== null ? r.s3 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono font-black text-blue-600">
+                          {r.avg !== null ? Number(r.avg.toFixed(2)) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })}
+        </div>
       );
     }
 
