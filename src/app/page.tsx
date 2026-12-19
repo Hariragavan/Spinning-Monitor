@@ -25,6 +25,7 @@ import { AiMonthAbstract } from '@/components/AiMonthAbstract';
 import { AiMonthlyPerformance } from '@/components/AiMonthlyPerformance';
 import { FitterMonthlyPerformance } from '@/components/FitterMonthlyPerformance';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { PageSkeleton } from '@/components/PageSkeleton';
 import { OperatorEmFormat } from '@/components/OperatorEmFormat';
 import { PerformanceChart } from '@/components/PerformanceChart';
 import { Sidebar, ALL_NAV_ITEMS, NAV_SECTIONS } from '@/components/Sidebar';
@@ -575,6 +576,15 @@ export default function Home() {
   const [isSupervisorMode, setIsSupervisorMode] = useState(false);
   const [subPagesCount, setSubPagesCount] = useState(1);
   const [isSystemReady, setIsSystemReady] = useState(false);
+
+  // Safety fallback so initial loading skeleton can never get stuck permanently
+  useEffect(() => {
+    if (isSystemReady) return;
+    const timer = window.setTimeout(() => {
+      setIsSystemReady(true);
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [isSystemReady]);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -3054,21 +3064,32 @@ export default function Home() {
           <UploadSection
             initialShed={selectedShed}
             onUploadSuccess={async (reportOrReports) => {
+              const deepMergeEm = (base: MachineEmData, delta: MachineEmData): MachineEmData => {
+                const next: MachineEmData = { ...base };
+                Object.entries(delta).forEach(([dStr, mObj]) => {
+                  const existingMachines = { ...(next[dStr] || {}) };
+                  Object.entries(mObj || {}).forEach(([mName, sObj]) => {
+                    existingMachines[mName] = { ...(existingMachines[mName] || {}), ...(sObj || {}) };
+                  });
+                  next[dStr] = existingMachines;
+                });
+                return next;
+              };
+
               if (Array.isArray(reportOrReports)) {
                 let hasEm = false;
-                let mergedEm = { ...machineEm };
+                let deltaEm: MachineEmData = {};
                 for (const r of reportOrReports) {
                   await apiClient.saveDailyReport(r);
                   if (r.emData) {
-                    Object.entries(r.emData).forEach(([dStr, mData]) => {
-                      mergedEm[dStr] = { ...(mergedEm[dStr] || {}), ...mData };
-                    });
+                    deltaEm = deepMergeEm(deltaEm, r.emData);
                     hasEm = true;
                   }
                 }
                 if (hasEm) {
-                  setMachineEm(mergedEm);
-                  await apiClient.saveMachineEm(mergedEm);
+                  setMachineEm(prev => deepMergeEm(prev, deltaEm));
+                  const ok = await apiClient.saveMachineEm(deltaEm);
+                  if (!ok) throw new Error('Failed to save Machine EM data to database.');
                 }
                 await syncMastersFromReports(reportOrReports);
                 const refreshed = await apiClient.fetchInitialData();
@@ -3077,12 +3098,10 @@ export default function Home() {
               } else {
                 await apiClient.saveDailyReport(reportOrReports);
                 if (reportOrReports.emData) {
-                  const mergedEm = { ...machineEm };
-                  Object.entries(reportOrReports.emData).forEach(([dStr, mData]) => {
-                    mergedEm[dStr] = { ...(mergedEm[dStr] || {}), ...mData };
-                  });
-                  setMachineEm(mergedEm);
-                  await apiClient.saveMachineEm(mergedEm);
+                  const deltaEm = reportOrReports.emData;
+                  setMachineEm(prev => deepMergeEm(prev, deltaEm));
+                  const ok = await apiClient.saveMachineEm(deltaEm);
+                  if (!ok) throw new Error('Failed to save Machine EM data to database.');
                 }
                 await syncMastersFromReports(reportOrReports);
                 setDailyReport(reportOrReports);
@@ -3097,10 +3116,52 @@ export default function Home() {
               setWorkers(updated);
               await apiClient.saveWorkers(updated);
             }}
-            onMachineEmUpdate={async (newEmData) => {
-              const merged = { ...machineEm, ...newEmData };
-              setMachineEm(merged);
-              await apiClient.saveMachineEm(merged);
+            onMachineEmUpdate={async (newEmData, uploadShed) => {
+              const targetShed = uploadShed || selectedShed;
+              const ok = await apiClient.saveMachineEm(newEmData, targetShed);
+              if (!ok) {
+                throw new Error('Failed to save Machine EM data to the database. Please try again.');
+              }
+              setMachineEm(prev => {
+                const next: MachineEmData = { ...prev };
+                Object.entries(newEmData).forEach(([dStr, mObj]) => {
+                  // Populate both canonical DD/MM/YYYY and ISO YYYY-MM-DD keys so every view matches immediately
+                  const parts = parseUniversalDateParts(dStr);
+                  const dKeys = new Set<string>([dStr, normalizeToCanonicalDate(dStr)]);
+                  if (parts) {
+                    const dd = String(parts.day).padStart(2, '0');
+                    const mm = String(parts.month).padStart(2, '0');
+                    dKeys.add(`${dd}/${mm}/${parts.year}`);
+                    dKeys.add(`${parts.year}-${mm}-${dd}`);
+                  }
+                  dKeys.forEach(dk => {
+                    const existingMachines = { ...(next[dk] || {}) };
+                    Object.entries(mObj || {}).forEach(([mName, sObj]) => {
+                      const upper = mName.trim().toUpperCase().replace(/\s+/g, '');
+                      const mKeys = new Set<string>([mName, upper]);
+                      const digits = upper.match(/\d+/);
+                      if (digits) {
+                        const raw = digits[0];
+                        const p2 = raw.padStart(2, '0');
+                        const unpad = String(parseInt(raw, 10));
+                        if (upper.startsWith('RF')) {
+                          mKeys.add(`RF${p2}`);
+                          mKeys.add(`RF-${p2}`);
+                          mKeys.add(`RF${unpad}`);
+                        } else if (upper.startsWith('K')) {
+                          mKeys.add(`K${p2}`);
+                          mKeys.add(`K${unpad}`);
+                        }
+                      }
+                      mKeys.forEach(mk => {
+                        existingMachines[mk] = { ...(existingMachines[mk] || {}), ...(sObj || {}) };
+                      });
+                    });
+                    next[dk] = existingMachines;
+                  });
+                });
+                return next;
+              });
             }}
             countConversions={countConversions}
             history={reportHistory}
@@ -4235,21 +4296,15 @@ export default function Home() {
 
           <main className="flex-1 overflow-y-auto bg-stone-100 print:block print:overflow-visible print:bg-white">
             <div className="w-full max-w-full h-full relative p-2.5 md:p-3.5 lg:p-4.5">
-              {!isSystemReady && (
-                <div className="absolute inset-0 z-[100] bg-white flex flex-col items-center justify-center text-center p-10">
-                  <div className="w-20 h-20 bg-stone-100 rounded-[2rem] flex items-center justify-center text-stone-300 mb-6 animate-pulse">
-                    <RefreshCw size={40} className="animate-spin text-emerald-600" />
+              {!isSystemReady ? (
+                <PageSkeleton activeTab={activeTab} />
+              ) : (
+                <AnimatePresence mode="wait">
+                  <div key={activeTab} className="w-full">
+                    {renderContent()}
                   </div>
-                  <h2 className="text-xl font-black text-stone-900 uppercase tracking-tighter mb-2">Connecting to Database</h2>
-                  <p className="text-stone-400 font-bold uppercase tracking-[0.3em] text-[10px]">Loading Spinning Mill Data...</p>
-                </div>
+                </AnimatePresence>
               )}
-
-              <AnimatePresence mode="wait">
-                <div key={activeTab} className="w-full">
-                  {renderContent()}
-                </div>
-              </AnimatePresence>
             </div>
           </main>
         </div>

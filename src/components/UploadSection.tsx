@@ -15,7 +15,7 @@ import { CalendarDatePicker } from './CalendarPickers';
 interface UploadSectionProps {
   onUploadSuccess: (report: DailyReport | DailyReport[]) => void;
   onWorkersUpdate?: (workers: Sider[]) => void;
-  onMachineEmUpdate?: (data: MachineEmData) => Promise<void>;
+  onMachineEmUpdate?: (data: MachineEmData, shed?: Shed) => Promise<void>;
   countConversions?: CountConversion[];
   initialShed?: Shed;
   history?: DailyReport[];
@@ -50,9 +50,13 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 }) => {
   const [isUploading, setIsUploading] = useState<string | null>(null);
   const [targetShed, setTargetShed] = useState<Shed>(initialShed);
+  useEffect(() => {
+    setTargetShed(initialShed);
+  }, [initialShed]);
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
   const [pendingReports, setPendingReports] = useState<Record<string, DailyReport>>({});
   const [previewModal, setPreviewModal] = useState<ExtractedPreview | null>(null);
+  const [isSavingPreview, setIsSavingPreview] = useState(false);
 
   // Top-Right Toast Notification state
   const [toast, setToast] = useState<ToastNotification | null>(null);
@@ -207,18 +211,20 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       filename = 'Incentive_Template.xlsx';
     } else if (type === 'em') {
       const now = new Date();
-      const d1 = `${String(now.getDate()).padStart(2, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${now.getFullYear()}`;
-      const nextDay = new Date(now.getTime() + 86400000);
-      const d2 = `${String(nextDay.getDate()).padStart(2, '0')}-${String(nextDay.getMonth() + 1).padStart(2, '0')}-${nextDay.getFullYear()}`;
-      const sampleMachines = targetShed === 'KTTM'
-        ? ['K01', 'K02', 'K03', 'K04', 'K05', 'K06']
-        : ['RF-01', 'RF-02', 'RF-03', 'RF-04', 'RF-05', 'RF-06'];
+      const fmtDate = (offsetDays: number) => {
+        const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+        return `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+      };
+      const d1 = fmtDate(0);
+      const d2 = fmtDate(1);
+      const d3 = fmtDate(2);
+      const sampleMachines = ['K01', 'K02', 'K03', 'K04', 'K05', 'K06'];
 
       data = [
-        ['Date:', d1, '', '', d2, '', ''],
-        ['Machine', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III'],
-        ...sampleMachines.map(m => [m, '', '', '', '', '', '']),
-        ['Grand Total', '', '', '', '', '', '']
+        ['Date:', d1, '', '', d2, '', '', d3, '', ''],
+        ['Machine', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III'],
+        ...sampleMachines.map(m => [m, '', '', '', '', '', '', '', '', '']),
+        ['Grand Total', '', '', '', '', '', '', '', '', '']
       ];
       filename = 'Machine_EM_Template.xlsx';
     } else {
@@ -233,6 +239,20 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
     }
 
     const ws = XLSX.utils.aoa_to_sheet(data);
+    if (type === 'em') {
+      // Merge each date header across its 3 shift columns (B1:D1, E1:G1, H1:J1)
+      ws['!merges'] = [
+        { s: { r: 0, c: 1 }, e: { r: 0, c: 3 } },
+        { s: { r: 0, c: 4 }, e: { r: 0, c: 6 } },
+        { s: { r: 0, c: 7 }, e: { r: 0, c: 9 } },
+      ];
+      ws['!cols'] = [
+        { wch: 14 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+      ];
+    }
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template');
     XLSX.writeFile(wb, filename);
@@ -278,11 +298,23 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       } else if (category === 'machine_em') {
         const data = await file.arrayBuffer();
         const workbook = XLSX.read(data);
-        const emData = parseMachineEmWorkbook(workbook);
+        const rawEmData = parseMachineEmWorkbook(workbook);
         
-        if (Object.keys(emData).length === 0) {
+        if (Object.keys(rawEmData).length === 0) {
           throw new Error("No valid Machine EM data found. Please ensure the Excel format matches the template.");
         }
+
+        // KTTM machines are named K01, K02, ... K06 — map RF-01..RF-06 from the template cleanly to K01..K06
+        const emData: MachineEmData = {};
+        Object.entries(rawEmData).forEach(([dStr, machines]) => {
+          emData[dStr] = {};
+          Object.entries(machines || {}).forEach(([mName, shifts]) => {
+            const clean = mName.trim().toUpperCase().replace(/\s+/g, '');
+            const rfMatch = clean.match(/^RF-?0*(\d+)$/);
+            const mappedName = rfMatch ? `K${rfMatch[1].padStart(2, '0')}` : clean;
+            emData[dStr][mappedName] = { ...(emData[dStr][mappedName] || {}), ...(shifts || {}) };
+          });
+        });
         
         const detectedDates = Object.keys(emData);
         const detectedDate = detectedDates.length > 0
@@ -291,9 +323,9 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 
         setPreviewModal({
           category: 'machine_em',
-          categoryTitle: 'Machine EM Update',
+          categoryTitle: 'Machine EM Update (KTTM)',
           fileName: file.name,
-          shed: targetShed,
+          shed: 'KTTM',
           date: detectedDate,
           emData: emData
         });
@@ -400,15 +432,16 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
   };
 
   const handleConfirmPreview = async () => {
-    if (!previewModal) return;
+    if (!previewModal || isSavingPreview) return;
     const { category, categoryTitle, shed, date, workers, emData, dailyReport, monthlyReports } = previewModal;
 
+    setIsSavingPreview(true);
     try {
       if (category === 'worker_master' && workers) {
         const workersWithShed = workers.map(w => ({ ...w, shed: w.shed || shed }));
         if (onWorkersUpdate) onWorkersUpdate(workersWithShed);
       } else if (category === 'machine_em' && emData) {
-        if (onMachineEmUpdate) await onMachineEmUpdate(emData);
+        if (onMachineEmUpdate) await onMachineEmUpdate(emData, 'KTTM');
       } else if (monthlyReports && monthlyReports.length > 0) {
         const withShed = monthlyReports.map(r => {
           const s = (r.shed || shed) as Shed;
@@ -434,13 +467,13 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
           });
         }
         if (Object.keys(aggregatedEm).length > 0 && onMachineEmUpdate) {
-          await onMachineEmUpdate(aggregatedEm);
+          await onMachineEmUpdate(aggregatedEm, shed);
         }
 
         onUploadSuccess(withShed);
       } else if (dailyReport) {
         if (emData && onMachineEmUpdate) {
-          await onMachineEmUpdate(emData);
+          await onMachineEmUpdate(emData, shed);
         }
         const finalReport: DailyReport = {
           ...dailyReport,
@@ -460,13 +493,16 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       setPreviewModal(null);
     } catch (err: any) {
       showToast('error', 'Files not uploaded', err?.message || 'Failed to commit extracted data.');
+    } finally {
+      setIsSavingPreview(false);
     }
   };
 
   const handleConfirmCurrentShedOnly = async () => {
-    if (!previewModal) return;
+    if (!previewModal || isSavingPreview) return;
     const { category, categoryTitle, shed, date, dailyReport, monthlyReports } = previewModal;
 
+    setIsSavingPreview(true);
     try {
       const activeReport = monthlyReports
         ? monthlyReports.find(r => normalizeShed(r.shed) === normalizeShed(shed))
@@ -491,7 +527,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       };
 
       if (finalReport.emData && onMachineEmUpdate) {
-        await onMachineEmUpdate(finalReport.emData);
+        await onMachineEmUpdate(finalReport.emData, shed);
       }
 
       setPendingReports(prev => ({
@@ -503,6 +539,8 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       setPreviewModal(null);
     } catch (err: any) {
       showToast('error', 'Files not uploaded', err?.message || 'Failed to commit extracted data for this shed.');
+    } finally {
+      setIsSavingPreview(false);
     }
   };
 
@@ -623,9 +661,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
     }
   };
 
+  const isKttmShed = normalizeShed(targetShed) === 'KTTM';
   const uploadCategories = [
     { id: 'daily_report', title: 'Production Statement', icon: FileUp, color: 'text-emerald-500' },
-    { id: 'machine_em', title: 'Machine EM Data', icon: FileCheck, color: 'text-blue-500' },
+    ...(isKttmShed ? [{ id: 'machine_em', title: 'Machine EM Data (KTTM)', icon: FileCheck, color: 'text-blue-500' }] : []),
     { id: 'worker_master', title: 'Worker Master Update', icon: Contact, color: 'text-rose-500' },
   ];
 
@@ -1656,7 +1695,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                     Shed No:
                   </span>
                   <div className="flex items-center bg-white p-0.5 rounded-xl border border-stone-200 shadow-2xs">
-                    {(['Shed 1', 'Shed 2', 'Shed 3', 'KTTM'] as const).map(s => {
+                    {(previewModal.category === 'machine_em'
+                      ? (['KTTM'] as const)
+                      : (['Shed 1', 'Shed 2', 'Shed 3', 'KTTM'] as const)
+                    ).map(s => {
                       const repForShed = previewModal.monthlyReports?.find(r => normalizeShed(r.shed) === normalizeShed(s)) || 
                         (normalizeShed(previewModal.dailyReport?.shed) === normalizeShed(s) ? previewModal.dailyReport : null);
                       const mCount = repForShed ? (repForShed.summaries?.length || new Set(repForShed.entries?.map(e => e.frameNo)).size) : 0;
@@ -1748,16 +1790,18 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 <button
                   type="button"
+                  disabled={isSavingPreview}
                   onClick={() => setPreviewModal(null)}
-                  className="flex-1 sm:flex-none px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-100 font-black text-xs uppercase tracking-wider transition-colors cursor-pointer"
+                  className="flex-1 sm:flex-none px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-100 disabled:opacity-50 disabled:cursor-not-allowed font-black text-xs uppercase tracking-wider transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1 && (
                   <button
                     type="button"
+                    disabled={isSavingPreview}
                     onClick={handleConfirmCurrentShedOnly}
-                    className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 disabled:opacity-50 disabled:cursor-not-allowed font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                     title={`Commit only ${previewModal.shed} data`}
                   >
                     Save Only {previewModal.shed}
@@ -1765,13 +1809,23 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                 )}
                 <button
                   type="button"
+                  disabled={isSavingPreview}
                   onClick={handleConfirmPreview}
-                  className="flex-1 sm:flex-none px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="flex-1 sm:flex-none px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 disabled:cursor-not-allowed text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <CheckCircle2 size={15} />
-                  {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1
-                    ? `Confirm & Save All (${previewModal.monthlyReports.length} Sheds)`
-                    : `Confirm & Save to ${previewModal.shed}`}
+                  {isSavingPreview ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 size={15} />
+                      {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1
+                        ? `Confirm & Save All (${previewModal.monthlyReports.length} Sheds)`
+                        : `Confirm & Save to ${previewModal.shed}`}
+                    </>
+                  )}
                 </button>
               </div>
             </div>

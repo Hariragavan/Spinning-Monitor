@@ -1,6 +1,7 @@
 import { DailyReport, Sider, IncentiveRule, CountConversion, SystemSettings, MachineEmData, FrozenMonthRecord, MachineMasterItem, User } from '@/types';
 
 const API_GET_CACHE_TTL_MS = 45000;
+const API_GET_TIMEOUT_MS = 15000;
 const apiInFlightMap = new Map<string, Promise<any>>();
 const apiCacheMap = new Map<string, { data: any; expiresAt: number }>();
 
@@ -17,14 +18,20 @@ function dedupedGetJson(url: string, fetchOptions: RequestInit, fallback: any) {
   if (existing) {
     return existing;
   }
-  const promise = fetch(url, fetchOptions)
-    .then(r => r.json())
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), API_GET_TIMEOUT_MS);
+  const promise = fetch(url, { ...fetchOptions, signal: controller.signal })
+    .then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    })
     .then(data => {
       apiCacheMap.set(key, { data, expiresAt: Date.now() + API_GET_CACHE_TTL_MS });
       return data;
     })
     .catch(() => fallback)
     .finally(() => {
+      window.clearTimeout(timeoutId);
       apiInFlightMap.delete(key);
     });
   apiInFlightMap.set(key, promise);
@@ -301,12 +308,20 @@ export const apiClient = {
     return res.ok;
   },
 
-  async saveMachineEm(data: MachineEmData): Promise<boolean> {
+  async saveMachineEm(data: MachineEmData, shed?: string): Promise<boolean> {
     const res = await fetch('/api/machine-em', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data })
+      body: JSON.stringify({ data, shed })
     });
+    if (res.ok && typeof window !== 'undefined') {
+      // Clear cached GET /api/machine-em responses so refreshes show the newly saved EM values immediately
+      for (const k of Array.from(apiCacheMap.keys())) {
+        if (k.startsWith('/api/machine-em')) {
+          apiCacheMap.delete(k);
+        }
+      }
+    }
     return res.ok;
   },
 

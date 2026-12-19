@@ -705,24 +705,33 @@ export async function getMappedMachineEmFromIotEm(
     const iotRecords = await emCol.find(query).sort({ date: 1, shift: 1, updatedAt: 1 }).toArray();
 
     const detailsMap: Record<string, Record<string, Record<string, IotEmSideDetail>>> = {};
+    const manualLockedKeys = new Set<string>();
 
     for (const rec of iotRecords) {
       if (!rec || !rec.machineNo || !rec.date) continue;
       const cleanIot = rec.machineNo.trim().toUpperCase();
       const shiftNum = Number(rec.shift || 1);
-      const emLeft = Number(rec.emLeft || 0);
-      const emRight = Number(rec.emRight || 0);
+      const isManual = Boolean((rec as any).isManualUpload);
+      let emLeft = Number(rec.emLeft || 0);
+      let emRight = Number(rec.emRight || 0);
       const emVal = Number(rec.emTotal ?? (emLeft + emRight));
-      // Calculate machine average EM (average of Left and Right EM, not total)
+      // Calculate machine average EM:
+      // - For KTTM / manually uploaded Excel EM values, Left and Right are the exact same EM value (never divide by 2)
+      // - For IoT side telemetry, average Left and Right EM
       let emAvg = 0;
-      if (emLeft > 0 && emRight > 0) {
+      if (isManual) {
+        const exactVal = emVal > 0 ? emVal : (emLeft > 0 ? emLeft : emRight);
+        emLeft = exactVal;
+        emRight = exactVal;
+        emAvg = exactVal;
+      } else if (emLeft > 0 && emRight > 0) {
         emAvg = Number(((emLeft + emRight) / 2).toFixed(2));
       } else if (emLeft > 0) {
         emAvg = Number(emLeft.toFixed(2));
       } else if (emRight > 0) {
         emAvg = Number(emRight.toFixed(2));
       } else if (emVal > 0) {
-        emAvg = Number((emVal / 2).toFixed(2));
+        emAvg = emVal;
       }
       const endBreakCountLeft = Number(rec.endBreakCountLeft || 0);
       const endBreakCountRight = Number(rec.endBreakCountRight || 0);
@@ -735,7 +744,7 @@ export async function getMappedMachineEmFromIotEm(
         shift: shiftNum,
         emLeft,
         emRight,
-        emTotal: emVal,
+        emTotal: isManual ? emAvg : emVal,
         emAvg,
         unit,
         endBreakCountLeft,
@@ -776,10 +785,18 @@ export async function getMappedMachineEmFromIotEm(
         if (!detailsMap[dKey]) detailsMap[dKey] = {};
 
         for (const fKey of targetKeys) {
+          const lockKey = `${dKey}__${fKey}__${shiftNum}`;
+          if (!isManual && manualLockedKeys.has(lockKey)) {
+            continue;
+          }
+          if (isManual) {
+            manualLockedKeys.add(lockKey);
+          }
+
           if (!merged[dKey][fKey]) merged[dKey][fKey] = {};
           if (!detailsMap[dKey][fKey]) detailsMap[dKey][fKey] = {};
 
-          // Record latest average EM value for this machine, date and shift (never sum/total)
+          // Record exact uploaded or latest average EM value for this machine, date and shift
           merged[dKey][fKey][shiftNum] = emAvg;
           merged[dKey][fKey][String(shiftNum)] = emAvg;
 
@@ -1238,6 +1255,16 @@ export async function syncShiftwiseDataToIotEm(dbInstance?: any, targetDate?: st
     const shiftDocs = await db.collection(IOT_COLLECTIONS.SHIFTWISE).find(query).toArray();
     if (!shiftDocs || shiftDocs.length === 0) return 0;
 
+    // Protect manually uploaded EM records (e.g. KTTM Excel uploads) from being overwritten by IoT sync
+    const manualDocs = await db
+      .collection(IOT_COLLECTIONS.EM)
+      .find({ isManualUpload: true }, { projection: { machineNo: 1, date: 1, shift: 1 } })
+      .toArray()
+      .catch(() => []);
+    const manualKeys = new Set<string>(
+      manualDocs.map((d: any) => `${String(d.machineNo || '').toUpperCase().trim()}__${d.date}__${Number(d.shift || 1)}`)
+    );
+
     const emBulkOps: any[] = [];
     for (const doc of shiftDocs) {
       const sDate = doc.shiftDate;
@@ -1264,6 +1291,9 @@ export async function syncShiftwiseDataToIotEm(dbInstance?: any, targetDate?: st
         const machineKeys = new Set([iotId, spinId, p3, rawNum].filter(Boolean));
 
         for (const mKey of machineKeys) {
+          if (manualKeys.has(`${mKey}__${sDate}__${shift}`)) {
+            continue;
+          }
           emBulkOps.push({
             updateOne: {
               filter: { machineNo: mKey, date: sDate, shift },
@@ -1293,7 +1323,16 @@ export async function syncShiftwiseDataToIotEm(dbInstance?: any, targetDate?: st
     }
 
     if (emBulkOps.length > 0) {
-      await db.collection(IOT_COLLECTIONS.EM).bulkWrite(emBulkOps, { ordered: false });
+      const BATCH_SIZE = 60;
+      const emCol = db.collection(IOT_COLLECTIONS.EM);
+      for (let i = 0; i < emBulkOps.length; i += BATCH_SIZE) {
+        const chunk = emBulkOps.slice(i, i + BATCH_SIZE);
+        try {
+          await emCol.bulkWrite(chunk, { ordered: false });
+        } catch (chunkErr: any) {
+          console.warn(`[syncShiftwiseDataToIotEm] batch ${i / BATCH_SIZE + 1} warning:`, chunkErr?.message || chunkErr);
+        }
+      }
     }
     return emBulkOps.length;
   } catch (err) {
