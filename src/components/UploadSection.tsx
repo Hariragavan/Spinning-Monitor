@@ -15,7 +15,7 @@ import { CalendarDatePicker } from './CalendarPickers';
 interface UploadSectionProps {
   onUploadSuccess: (report: DailyReport | DailyReport[]) => void;
   onWorkersUpdate?: (workers: Sider[]) => void;
-  onMachineEmUpdate?: (data: MachineEmData) => Promise<void>;
+  onMachineEmUpdate?: (data: MachineEmData, shed?: Shed) => Promise<void>;
   countConversions?: CountConversion[];
   initialShed?: Shed;
   history?: DailyReport[];
@@ -50,9 +50,13 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
 }) => {
   const [isUploading, setIsUploading] = useState<string | null>(null);
   const [targetShed, setTargetShed] = useState<Shed>(initialShed);
+  useEffect(() => {
+    setTargetShed(initialShed);
+  }, [initialShed]);
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
   const [pendingReports, setPendingReports] = useState<Record<string, DailyReport>>({});
   const [previewModal, setPreviewModal] = useState<ExtractedPreview | null>(null);
+  const [isSavingPreview, setIsSavingPreview] = useState(false);
 
   // Top-Right Toast Notification state
   const [toast, setToast] = useState<ToastNotification | null>(null);
@@ -206,26 +210,21 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       ];
       filename = 'Incentive_Template.xlsx';
     } else if (type === 'em') {
-      const today = new Date().toLocaleDateString('en-GB');
+      const now = new Date();
+      const fmtDate = (offsetDays: number) => {
+        const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetDays);
+        return `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+      };
+      const d1 = fmtDate(0);
+      const d2 = fmtDate(1);
+      const d3 = fmtDate(2);
+      const sampleMachines = ['K01', 'K02', 'K03', 'K04', 'K05', 'K06'];
+
       data = [
-        ['Date:', today, '', ''],
-        ['', '', '', ''],
-        ['Machine', 'Shift I', 'Shift II', 'Shift III'],
-        ['SP029', 2.5, 1.8, 2.0],
-        ['SP032', 3.8, 3.0, 3.8],
-        ['SP033', 3.0, 3.0, 3.8],
-        ['SP034', 3.2, 2.8, 3.1],
-        ['SP035', 4.9, 3.8, 3.6],
-        ['SP036', 2.3, 3.3, 3.1],
-        ['SP037', 3.0, 2.9, 3.0],
-        ['SP038', 3.1, 3.0, 3.2],
-        ['SP025', 2.8, 2.5, 2.7],
-        ['SP026', 3.5, 3.1, 3.4],
-        ['SP027', 3.2, 2.9, 3.0],
-        ['SP030', 3.4, 3.2, 3.3],
-        ['SP031', 3.3, 3.0, 3.2],
-        ['SP056', 3.1, 2.8, 3.0],
-        ['Grand Tot', 3.3, 3.0, 3.2]
+        ['Date:', d1, '', '', d2, '', '', d3, '', ''],
+        ['Machine', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III', 'Shift I', 'Shift II', 'Shift III'],
+        ...sampleMachines.map(m => [m, '', '', '', '', '', '', '', '', '']),
+        ['Grand Total', '', '', '', '', '', '', '', '', '']
       ];
       filename = 'Machine_EM_Template.xlsx';
     } else {
@@ -240,6 +239,20 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
     }
 
     const ws = XLSX.utils.aoa_to_sheet(data);
+    if (type === 'em') {
+      // Merge each date header across its 3 shift columns (B1:D1, E1:G1, H1:J1)
+      ws['!merges'] = [
+        { s: { r: 0, c: 1 }, e: { r: 0, c: 3 } },
+        { s: { r: 0, c: 4 }, e: { r: 0, c: 6 } },
+        { s: { r: 0, c: 7 }, e: { r: 0, c: 9 } },
+      ];
+      ws['!cols'] = [
+        { wch: 14 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+        { wch: 11 }, { wch: 11 }, { wch: 11 },
+      ];
+    }
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template');
     XLSX.writeFile(wb, filename);
@@ -285,19 +298,34 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       } else if (category === 'machine_em') {
         const data = await file.arrayBuffer();
         const workbook = XLSX.read(data);
-        const emData = parseMachineEmWorkbook(workbook);
+        const rawEmData = parseMachineEmWorkbook(workbook);
         
-        if (Object.keys(emData).length === 0) {
+        if (Object.keys(rawEmData).length === 0) {
           throw new Error("No valid Machine EM data found. Please ensure the Excel format matches the template.");
         }
+
+        // KTTM machines are named K01, K02, ... K06 — map RF-01..RF-06 from the template cleanly to K01..K06
+        const emData: MachineEmData = {};
+        Object.entries(rawEmData).forEach(([dStr, machines]) => {
+          emData[dStr] = {};
+          Object.entries(machines || {}).forEach(([mName, shifts]) => {
+            const clean = mName.trim().toUpperCase().replace(/\s+/g, '');
+            const rfMatch = clean.match(/^RF-?0*(\d+)$/);
+            const mappedName = rfMatch ? `K${rfMatch[1].padStart(2, '0')}` : clean;
+            emData[dStr][mappedName] = { ...(emData[dStr][mappedName] || {}), ...(shifts || {}) };
+          });
+        });
         
-        const detectedDate = Object.keys(emData)[0] || `${selectedDate.split('-')[2]}/${selectedDate.split('-')[1]}/${selectedDate.split('-')[0]}`;
+        const detectedDates = Object.keys(emData);
+        const detectedDate = detectedDates.length > 0
+          ? detectedDates.join(', ')
+          : `${selectedDate.split('-')[2]}/${selectedDate.split('-')[1]}/${selectedDate.split('-')[0]}`;
 
         setPreviewModal({
           category: 'machine_em',
-          categoryTitle: 'Machine EM Update',
+          categoryTitle: 'Machine EM Update (KTTM)',
           fileName: file.name,
-          shed: targetShed,
+          shed: 'KTTM',
           date: detectedDate,
           emData: emData
         });
@@ -404,15 +432,16 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
   };
 
   const handleConfirmPreview = async () => {
-    if (!previewModal) return;
+    if (!previewModal || isSavingPreview) return;
     const { category, categoryTitle, shed, date, workers, emData, dailyReport, monthlyReports } = previewModal;
 
+    setIsSavingPreview(true);
     try {
       if (category === 'worker_master' && workers) {
         const workersWithShed = workers.map(w => ({ ...w, shed: w.shed || shed }));
         if (onWorkersUpdate) onWorkersUpdate(workersWithShed);
       } else if (category === 'machine_em' && emData) {
-        if (onMachineEmUpdate) await onMachineEmUpdate(emData);
+        if (onMachineEmUpdate) await onMachineEmUpdate(emData, 'KTTM');
       } else if (monthlyReports && monthlyReports.length > 0) {
         const withShed = monthlyReports.map(r => {
           const s = (r.shed || shed) as Shed;
@@ -438,13 +467,13 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
           });
         }
         if (Object.keys(aggregatedEm).length > 0 && onMachineEmUpdate) {
-          await onMachineEmUpdate(aggregatedEm);
+          await onMachineEmUpdate(aggregatedEm, shed);
         }
 
         onUploadSuccess(withShed);
       } else if (dailyReport) {
         if (emData && onMachineEmUpdate) {
-          await onMachineEmUpdate(emData);
+          await onMachineEmUpdate(emData, shed);
         }
         const finalReport: DailyReport = {
           ...dailyReport,
@@ -464,13 +493,16 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       setPreviewModal(null);
     } catch (err: any) {
       showToast('error', 'Files not uploaded', err?.message || 'Failed to commit extracted data.');
+    } finally {
+      setIsSavingPreview(false);
     }
   };
 
   const handleConfirmCurrentShedOnly = async () => {
-    if (!previewModal) return;
+    if (!previewModal || isSavingPreview) return;
     const { category, categoryTitle, shed, date, dailyReport, monthlyReports } = previewModal;
 
+    setIsSavingPreview(true);
     try {
       const activeReport = monthlyReports
         ? monthlyReports.find(r => normalizeShed(r.shed) === normalizeShed(shed))
@@ -495,7 +527,7 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       };
 
       if (finalReport.emData && onMachineEmUpdate) {
-        await onMachineEmUpdate(finalReport.emData);
+        await onMachineEmUpdate(finalReport.emData, shed);
       }
 
       setPendingReports(prev => ({
@@ -507,6 +539,8 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       setPreviewModal(null);
     } catch (err: any) {
       showToast('error', 'Files not uploaded', err?.message || 'Failed to commit extracted data for this shed.');
+    } finally {
+      setIsSavingPreview(false);
     }
   };
 
@@ -627,9 +661,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
     }
   };
 
+  const isKttmShed = normalizeShed(targetShed) === 'KTTM';
   const uploadCategories = [
     { id: 'daily_report', title: 'Production Statement', icon: FileUp, color: 'text-emerald-500' },
-    { id: 'machine_em', title: 'Machine EM Data', icon: FileCheck, color: 'text-blue-500' },
+    ...(isKttmShed ? [{ id: 'machine_em', title: 'Machine EM Data (KTTM)', icon: FileCheck, color: 'text-blue-500' }] : []),
     { id: 'worker_master', title: 'Worker Master Update', icon: Contact, color: 'text-rose-500' },
   ];
 
@@ -865,8 +900,8 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
             <span className="text-sm font-black text-stone-800 font-mono">{totalPoints} Values</span>
           </div>
           <div className="bg-white p-2.5 rounded-xl border border-stone-200">
-            <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Average EM%</span>
-            <span className="text-sm font-black text-stone-800 font-mono">{avgEm.toFixed(1)}%</span>
+            <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Average EM</span>
+            <span className="text-sm font-black text-stone-800 font-mono">{Number(avgEm.toFixed(2))}</span>
           </div>
           <div className="bg-white p-2.5 rounded-xl border border-stone-200">
             <span className="text-[10px] font-black uppercase tracking-wider text-stone-400 block">Dates In File</span>
@@ -1122,59 +1157,79 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
       );
     }
 
-    // 4. Machine EM Update
+    // 4. Machine EM Update (grouped date by date, exact unrounded EM values without %)
     if (modal.category === 'machine_em' && modal.emData) {
+      const sortedDates = Object.keys(modal.emData).sort((a, b) => {
+        const pa = parseUniversalDateParts(a);
+        const pb = parseUniversalDateParts(b);
+        if (pa && pb) {
+          return new Date(pa.year, pa.month - 1, pa.day).getTime() - new Date(pb.year, pb.month - 1, pb.day).getTime();
+        }
+        return a.localeCompare(b);
+      });
+
       const emRows: { date: string; machine: string; s1: number | null; s2: number | null; s3: number | null; avg: number | null }[] = [];
-      Object.entries(modal.emData).forEach(([dStr, machines]) => {
-        Object.entries(machines).forEach(([mName, shifts]) => {
-          const s1 = shifts['1'] !== undefined ? shifts['1'] : null;
-          const s2 = shifts['2'] !== undefined ? shifts['2'] : null;
-          const s3 = shifts['3'] !== undefined ? shifts['3'] : null;
-          const vals = [s1, s2, s3].filter((v): v is number => v !== null);
-          const avg = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
-          emRows.push({ date: dStr, machine: mName, s1, s2, s3, avg });
-        });
+      sortedDates.forEach(dStr => {
+        const machines = modal.emData![dStr] || {};
+        Object.entries(machines)
+          .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+          .forEach(([mName, shifts]) => {
+            const s1 = shifts['1'] !== undefined ? shifts['1'] : null;
+            const s2 = shifts['2'] !== undefined ? shifts['2'] : null;
+            const s3 = shifts['3'] !== undefined ? shifts['3'] : null;
+            const vals = [s1, s2, s3].filter((v): v is number => v !== null);
+            const avg = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+            emRows.push({ date: dStr, machine: mName, s1, s2, s3, avg });
+          });
       });
 
       return (
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="bg-stone-100/90 text-stone-600 font-black text-[10px] uppercase tracking-wider sticky top-0 z-10 border-b border-stone-200">
-              <th className="py-2.5 px-4">#</th>
-              <th className="py-2.5 px-4">Date</th>
-              <th className="py-2.5 px-4">Machine</th>
-              <th className="py-2.5 px-4 text-right">Shift 1 EM%</th>
-              <th className="py-2.5 px-4 text-right">Shift 2 EM%</th>
-              <th className="py-2.5 px-4 text-right">Shift 3 EM%</th>
-              <th className="py-2.5 px-4 text-right font-black text-blue-700">Machine Avg EM%</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-stone-100">
-            {emRows.map((r, idx) => (
-              <tr key={idx} className="hover:bg-blue-50/40 transition-colors font-medium">
-                <td className="py-2 px-4 text-stone-400 font-mono">{idx + 1}</td>
-                <td className="py-2 px-4 font-bold text-stone-800">{r.date}</td>
-                <td className="py-2 px-4 font-black text-stone-900">{r.machine}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s1 !== null ? `${r.s1.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s2 !== null ? `${r.s2.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s3 !== null ? `${r.s3.toFixed(1)}%` : '—'}</td>
-                <td className="py-2 px-4 text-right font-mono font-black text-blue-600">
-                  {r.avg !== null ? `${r.avg.toFixed(1)}%` : '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot className="sticky bottom-0 bg-stone-900 text-white font-black text-xs z-10">
-            <tr>
-              <td className="py-2.5 px-4 uppercase tracking-wider" colSpan={6}>
-                Total Rows ({emRows.length} M/C records)
-              </td>
-              <td className="py-2.5 px-4 text-right font-mono text-blue-300">
-                {emRows.length > 0 ? (emRows.reduce((sum, r) => sum + (r.avg || 0), 0) / emRows.length).toFixed(1) + '%' : '—'}
-              </td>
-            </tr>
-          </tfoot>
-        </table>
+        <div className="space-y-5 p-3">
+          {sortedDates.map(dStr => {
+            const dateRows = emRows.filter(r => r.date === dStr);
+            const dateAvg = dateRows.length > 0
+              ? Number((dateRows.reduce((sum, r) => sum + (r.avg || 0), 0) / dateRows.length).toFixed(2))
+              : null;
+            return (
+              <div key={dStr} className="border border-stone-200 rounded-xl overflow-hidden bg-white shadow-2xs">
+                <div className="bg-blue-50/80 border-b border-blue-200 px-4 py-2 flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-blue-900">
+                    Date: {dStr}
+                  </span>
+                  <span className="text-[11px] font-bold text-blue-700 font-mono">
+                    {dateRows.length} Machines · Avg EM: {dateAvg !== null ? dateAvg : '—'}
+                  </span>
+                </div>
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-stone-100/90 text-stone-600 font-black text-[10px] uppercase tracking-wider border-b border-stone-200">
+                      <th className="py-2 px-4">#</th>
+                      <th className="py-2 px-4">Machine</th>
+                      <th className="py-2 px-4 text-right">Shift 1 EM</th>
+                      <th className="py-2 px-4 text-right">Shift 2 EM</th>
+                      <th className="py-2 px-4 text-right">Shift 3 EM</th>
+                      <th className="py-2 px-4 text-right font-black text-blue-700">Machine Avg EM</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {dateRows.map((r, idx) => (
+                      <tr key={`${dStr}-${r.machine}-${idx}`} className="hover:bg-blue-50/40 transition-colors font-medium">
+                        <td className="py-2 px-4 text-stone-400 font-mono">{idx + 1}</td>
+                        <td className="py-2 px-4 font-black text-stone-900">{r.machine}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s1 !== null ? r.s1 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s2 !== null ? r.s2 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono text-stone-700">{r.s3 !== null ? r.s3 : '—'}</td>
+                        <td className="py-2 px-4 text-right font-mono font-black text-blue-600">
+                          {r.avg !== null ? Number(r.avg.toFixed(2)) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })}
+        </div>
       );
     }
 
@@ -1640,7 +1695,10 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                     Shed No:
                   </span>
                   <div className="flex items-center bg-white p-0.5 rounded-xl border border-stone-200 shadow-2xs">
-                    {(['Shed 1', 'Shed 2', 'Shed 3', 'KTTM'] as const).map(s => {
+                    {(previewModal.category === 'machine_em'
+                      ? (['KTTM'] as const)
+                      : (['Shed 1', 'Shed 2', 'Shed 3', 'KTTM'] as const)
+                    ).map(s => {
                       const repForShed = previewModal.monthlyReports?.find(r => normalizeShed(r.shed) === normalizeShed(s)) || 
                         (normalizeShed(previewModal.dailyReport?.shed) === normalizeShed(s) ? previewModal.dailyReport : null);
                       const mCount = repForShed ? (repForShed.summaries?.length || new Set(repForShed.entries?.map(e => e.frameNo)).size) : 0;
@@ -1732,16 +1790,18 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 <button
                   type="button"
+                  disabled={isSavingPreview}
                   onClick={() => setPreviewModal(null)}
-                  className="flex-1 sm:flex-none px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-100 font-black text-xs uppercase tracking-wider transition-colors cursor-pointer"
+                  className="flex-1 sm:flex-none px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:bg-stone-100 disabled:opacity-50 disabled:cursor-not-allowed font-black text-xs uppercase tracking-wider transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1 && (
                   <button
                     type="button"
+                    disabled={isSavingPreview}
                     onClick={handleConfirmCurrentShedOnly}
-                    className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-300 text-stone-800 disabled:opacity-50 disabled:cursor-not-allowed font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                     title={`Commit only ${previewModal.shed} data`}
                   >
                     Save Only {previewModal.shed}
@@ -1749,13 +1809,23 @@ export const UploadSection: React.FC<UploadSectionProps> = ({
                 )}
                 <button
                   type="button"
+                  disabled={isSavingPreview}
                   onClick={handleConfirmPreview}
-                  className="flex-1 sm:flex-none px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="flex-1 sm:flex-none px-6 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 disabled:cursor-not-allowed text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <CheckCircle2 size={15} />
-                  {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1
-                    ? `Confirm & Save All (${previewModal.monthlyReports.length} Sheds)`
-                    : `Confirm & Save to ${previewModal.shed}`}
+                  {isSavingPreview ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 size={15} />
+                      {previewModal.category === 'daily_report' && previewModal.monthlyReports && previewModal.monthlyReports.length > 1
+                        ? `Confirm & Save All (${previewModal.monthlyReports.length} Sheds)`
+                        : `Confirm & Save to ${previewModal.shed}`}
+                    </>
+                  )}
                 </button>
               </div>
             </div>

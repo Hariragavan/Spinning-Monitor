@@ -23,6 +23,7 @@ export interface NavSection {
 export interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
+  selectedShed?: string;
   onTvMode: () => void;
   onSeedData: () => void;
   isCollapsed?: boolean;
@@ -81,6 +82,7 @@ export const ALL_NAV_ITEMS: NavItem[] = NAV_SECTIONS.flatMap(s => s.items);
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   setActiveTab,
+  selectedShed = 'Shed 1',
   onTvMode,
   onSeedData,
   isCollapsed = false,
@@ -117,11 +119,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   }, [activeTab]);
 
+  const isKttmShed = (selectedShed || '').trim().toUpperCase() === 'KTTM';
   const filteredSections = NAV_SECTIONS.map(section => ({
     ...section,
     items: section.items.filter(item =>
-      item.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      item.id.toLowerCase().includes(searchQuery.toLowerCase())
+      (item.id !== 'ai-maintenance' || isKttmShed) &&
+      (item.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        item.id.toLowerCase().includes(searchQuery.toLowerCase()))
     )
   })).filter(section => section.items.length > 0);
 

@@ -199,7 +199,10 @@ export const IotMachineMatchingSettings: React.FC<IotMachineMatchingSettingsProp
 
   useEffect(() => {
     loadIotEmData();
-    const interval = setInterval(loadIotEmData, 45000);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      loadIotEmData();
+    }, 45000);
     return () => clearInterval(interval);
   }, [loadIotEmData]);
 

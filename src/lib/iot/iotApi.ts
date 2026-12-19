@@ -52,7 +52,8 @@ function setStored<T>(key: string, value: T): void {
 export const IOT_REMOTE_API_BASE = '/api/iot';
 export const IOT_COMMON_API_URL = '/api/iot/common';
 
-const GET_CACHE_TTL_MS = 12000;
+const GET_CACHE_TTL_MS = 45000;
+const MASTER_GET_CACHE_TTL_MS = 5 * 60 * 1000;
 const inFlightGetMap = new Map<string, Promise<any>>();
 const getCacheMap = new Map<string, { data: any; expiresAt: number }>();
 
@@ -75,10 +76,11 @@ async function fetchWithFallback<T>(url: string, init?: RequestInit, fallback?: 
       return existing as Promise<T>;
     }
 
+    const ttlMs = cacheKey.includes('/master/') ? MASTER_GET_CACHE_TTL_MS : GET_CACHE_TTL_MS;
     const reqPromise = (async () => {
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 25000);
+        const timeout = setTimeout(() => controller.abort(), 10000);
         const headers: Record<string, string> = {
           Accept: 'application/json',
           ...((init?.headers as Record<string, string>) || {})
@@ -87,7 +89,7 @@ async function fetchWithFallback<T>(url: string, init?: RequestInit, fallback?: 
         clearTimeout(timeout);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        getCacheMap.set(cacheKey, { data, expiresAt: Date.now() + GET_CACHE_TTL_MS });
+        getCacheMap.set(cacheKey, { data, expiresAt: Date.now() + ttlMs });
         return data;
       } catch (err) {
         if (fallback !== undefined) return fallback;

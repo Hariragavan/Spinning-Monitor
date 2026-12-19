@@ -13,26 +13,86 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
 
   const d = new Date();
   const todayStr = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-  
-  // Check if grid contains a standard vertical table (Machine | Shift I | Shift II | Shift III)
-  const vertical = extractEmbeddedMachineEm(rows, todayStr);
-  if (vertical && vertical.emData) {
-    const hasAny = Object.values(vertical.emData).some(m => Object.keys(m).length > 0);
-    if (hasAny) return vertical.emData;
+
+  // Find the Date row dynamically (supports blank rows above Date: in Excel)
+  let dateRowIdx = 0;
+  let bestDateCount = 0;
+  for (let r = 0; r < Math.min(10, rows.length); r++) {
+    const candidate = rows[r] || [];
+    let cnt = 0;
+    for (const c of candidate) {
+      if (c !== undefined && c !== null && String(c).trim() !== '') {
+        const s = String(c).replace(/date\s*[:\s]*/i, '').trim();
+        if (/\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{2,4}/.test(s) || c instanceof Date || (typeof c === 'number' && c > 20000)) {
+          cnt++;
+        }
+      }
+    }
+    if (cnt > bestDateCount) {
+      bestDateCount = cnt;
+      dateRowIdx = r;
+    }
+  }
+
+  const row0 = rows[dateRowIdx] || [];
+  const row1 = rows[dateRowIdx + 1] || [];
+
+  // Detect whether row1 is a horizontal shift header row (e.g. "Shift I", "Shift II", "Shift III", "1", "2", "3")
+  const parseShiftHeader = (rawVal: any): string | null => {
+    const s = String(rawVal ?? '').trim().toUpperCase();
+    if (!s) return null;
+    if (s.includes('SHIFT')) {
+      if (/\b(III|3)\b/.test(s)) return '3';
+      if (/\b(II|2)\b/.test(s)) return '2';
+      if (/\b(I|1)\b/.test(s)) return '1';
+    }
+    const clean = s.includes('.') ? s.split('.')[0] : s;
+    if (clean === 'I' || clean === '1' || clean === 'S1' || clean === 'SH1') return '1';
+    if (clean === 'II' || clean === '2' || clean === 'S2' || clean === 'SH2') return '2';
+    if (clean === 'III' || clean === '3' || clean === 'S3' || clean === 'SH3') return '3';
+    return null;
+  };
+
+  let hasHorizontalShiftHeaders = false;
+  for (let c = 1; c < row1.length; c++) {
+    if (parseShiftHeader(row1[c])) {
+      hasHorizontalShiftHeaders = true;
+      break;
+    }
+  }
+
+  // Only use vertical single-date extractor when there is at most 1 date column AND no horizontal Shift I/II/III headers
+  if (bestDateCount <= 1 && !hasHorizontalShiftHeaders) {
+    let explicitDate = todayStr;
+    for (let r = 0; r < Math.min(6, rows.length); r++) {
+      for (let c = 0; c < Math.min(4, (rows[r] || []).length); c++) {
+        const cell = rows[r][c];
+        if (cell === undefined || cell === null) continue;
+        const raw = String(cell).replace(/date\s*[:\s]*/i, '').trim();
+        const m = raw.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
+        if (m) {
+          const yr = m[3].length === 2 ? `20${m[3]}` : m[3];
+          explicitDate = `${m[1].padStart(2, '0')}/${m[2].padStart(2, '0')}/${yr}`;
+          break;
+        }
+      }
+    }
+    const vertical = extractEmbeddedMachineEm(rows, explicitDate);
+    if (vertical && vertical.emData) {
+      const hasAny = Object.values(vertical.emData).some(m => Object.keys(m).length > 0);
+      if (hasAny) return vertical.emData;
+    }
   }
   
-  if (rows.length < 3) return result;
-
-  const row0 = rows[0] || [];
-  const row1 = rows[1] || [];
-  const row2 = rows[2] || [];
+  if (rows.length < dateRowIdx + 3) return result;
   
-  // Dynamic date format detector: detect MM/DD vs DD/MM based on row0 cells
+  // Dynamic date format detector: detect MM/DD vs DD/MM based on row0 cells (starting from col B)
   let detectedFormat: 'DD/MM' | 'MM/DD' = 'DD/MM';
   const firstParts: number[] = [];
   const secondParts: number[] = [];
   
-  for (const cellVal of row0) {
+  for (let c = 1; c < row0.length; c++) {
+    const cellVal = row0[c];
     if (cellVal !== undefined && cellVal !== null && cellVal !== '') {
       let cellStr = '';
       if (cellVal instanceof Date || (typeof cellVal === 'object' && cellVal !== null && typeof (cellVal as any).getMonth === 'function')) {
@@ -83,8 +143,9 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
   const colDates: (string | null)[] = [];
   let lastDateStr: string | null = null;
   
-  function normalizeDateString(str: string): string {
+  function normalizeDateString(str: string): string | null {
     const trimmed = str.replace(/date\s*[:\s]*/i, '').trim();
+    if (!trimmed) return null;
     const divider = trimmed.includes('-') ? '-' : trimmed.includes('/') ? '/' : trimmed.includes('.') ? '.' : null;
     if (divider) {
       const parts = trimmed.split(divider);
@@ -124,10 +185,12 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
         return `${day.padStart(2, '0')}/${month.padStart(2, '0')}/2026`;
       }
     }
-    return trimmed;
+    return null;
   }
   
-  for (let colIdx = 0; colIdx < Math.max(row0.length, row1.length, row2.length); colIdx++) {
+  // Map column B (index 1) onward: each date applies to its column and subsequent shift columns (e.g. B/C/D, E/F/G, H/I/J)
+  const totalCols = Math.max(row0.length, row1.length);
+  for (let colIdx = 1; colIdx < totalCols; colIdx++) {
     const cellVal0 = row0[colIdx];
     if (cellVal0 !== undefined && cellVal0 !== null && cellVal0 !== '') {
       if (cellVal0 instanceof Date || (typeof cellVal0 === 'object' && cellVal0 !== null && typeof (cellVal0 as any).getMonth === 'function')) {
@@ -144,19 +207,25 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
         const yyyy = d.getUTCFullYear();
         lastDateStr = `${dd}/${mm}/${yyyy}`;
       } else {
-        lastDateStr = normalizeDateString(String(cellVal0).trim());
+        const normalized = normalizeDateString(String(cellVal0).trim());
+        if (normalized) {
+          lastDateStr = normalized;
+        }
       }
     }
     colDates[colIdx] = lastDateStr;
   }
   
-  for (let rIdx = 3; rIdx < rows.length; rIdx++) {
+  // Data rows start immediately after the Shift row (dateRowIdx + 2, e.g., Row 3 = RF-01)
+  const dataStartIdx = dateRowIdx + 2;
+  for (let rIdx = dataStartIdx; rIdx < rows.length; rIdx++) {
     const row = rows[rIdx];
     if (!row || row.length === 0) continue;
     
     const rawMachineLabel = String(row[0] || '').trim();
     if (!rawMachineLabel) continue;
-    if (rawMachineLabel.toLowerCase().includes('grand total') || rawMachineLabel.toLowerCase().includes('total')) {
+    const lowerLabel = rawMachineLabel.toLowerCase();
+    if (lowerLabel.includes('grand total') || lowerLabel.includes('total') || lowerLabel === 'machine' || lowerLabel === 'date:') {
       continue;
     }
     
@@ -166,19 +235,15 @@ export function parseMachineEmWorkbook(workbook: XLSX.WorkBook): MachineEmData {
       const dateStr = colDates[colIdx];
       if (!dateStr) continue;
       
-      let shiftNum = String(row1[colIdx] || row2[colIdx] || '').trim();
-      if (shiftNum.includes('.')) {
-        shiftNum = shiftNum.split('.')[0];
-      }
-      if (shiftNum !== '1' && shiftNum !== '2' && shiftNum !== '3') {
-        shiftNum = String(((colIdx - 1) % 3) + 1);
-      }
+      // Shift 1, 2, 3 from row1 (Shift I / Shift II / Shift III), fallback to column offset within 3-col date block
+      const shiftNum = parseShiftHeader(row1[colIdx]) || String(((colIdx - 1) % 3) + 1);
       
       const cellVal = row[colIdx];
       if (cellVal === undefined || cellVal === null || String(cellVal).trim() === '') {
         continue;
       }
       
+      // Preserve exact unrounded decimal EM value (never round, never convert to %)
       const emVal = parseFloat(String(cellVal));
       if (isNaN(emVal)) continue;
       

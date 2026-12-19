@@ -304,7 +304,10 @@ export const CountWiseFrames: React.FC<CountWiseFramesProps> = ({
     };
 
     fetchLiveEm();
-    const interval = setInterval(fetchLiveEm, 45000); // 45-second live EM polling
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      fetchLiveEm();
+    }, 45000); // 45-second live EM polling
     return () => clearInterval(interval);
   }, [report.date]);
 
@@ -346,7 +349,10 @@ export const CountWiseFrames: React.FC<CountWiseFramesProps> = ({
     };
 
     fetchLiveStatuses();
-    const interval = setInterval(fetchLiveStatuses, 30000); // 30s live status poll
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      fetchLiveStatuses();
+    }, 45000); // 45s live status poll
     return () => {
       isMounted = false;
       clearInterval(interval);

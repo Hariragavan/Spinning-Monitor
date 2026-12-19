@@ -116,10 +116,20 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
     }
   };
 
-  // Live EM background refresh state from MongoDB
+  // Live EM background refresh state from MongoDB (deep-merged so newly uploaded machineEm prop always wins immediately)
   const [liveMachineEm, setLiveMachineEm] = useState<MachineEmData | null>(null);
   const effectiveMachineEm = useMemo(() => {
-    return liveMachineEm || machineEm || {};
+    if (!liveMachineEm) return machineEm || {};
+    if (!machineEm) return liveMachineEm;
+    const merged: MachineEmData = { ...liveMachineEm };
+    Object.entries(machineEm).forEach(([dStr, mObj]) => {
+      const existingMachines = { ...(merged[dStr] || {}) };
+      Object.entries(mObj || {}).forEach(([mName, sObj]) => {
+        existingMachines[mName] = { ...(existingMachines[mName] || {}), ...(sObj || {}) };
+      });
+      merged[dStr] = existingMachines;
+    });
+    return merged;
   }, [liveMachineEm, machineEm]);
 
   // Scope history and workers to the active shed
@@ -441,15 +451,10 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
 
     const mappedDev = resolveMappedDevice(dateMapping, cleanMachine);
     const hasMappedDev = !!(mappedDev && mappedDev !== 'NONE' && mappedDev !== 'unassigned');
-    const isKttm = cleanMachine.startsWith('K') || targetNorm === 'KTTM';
-
-    // If machine has recorded/live EM telemetry data on this date & shift, it definitely ran!
-    // But for KTTM machines: strictly only if explicitly mapped to an IoT device in settings!
-    if (!isKttm || hasMappedDev) {
-      const emVal = getMachineEmValue(effectiveMachineEm, date, cleanMachine, shift, dateMapping);
-      if (emVal !== undefined && emVal !== null) {
-        return true;
-      }
+    // If machine has recorded/uploaded/live EM telemetry data on this date & shift, it definitely ran!
+    const emVal = getMachineEmValue(effectiveMachineEm, date, cleanMachine, shift, dateMapping);
+    if (emVal !== undefined && emVal !== null) {
+      return true;
     }
 
     // For today: if machine is mapped to an active IoT device, it runs live
@@ -1649,9 +1654,11 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
 
         shifts.forEach(shift => {
           const isAssigned = isMachineAssignedOnShift(date, shift, machine);
-          const val = (isAssigned && isIotAssigned)
+          const isKttmRow = machine.startsWith('K') || normalizeShed(activeShedTab) === 'KTTM';
+          const emVal = (isKttmRow || (isAssigned && isIotAssigned))
             ? getMachineEmValue(effectiveMachineEm, date, machine, shift, dateMapping)
             : undefined;
+          const val = emVal !== undefined && emVal !== null && Number(emVal) > 0 ? emVal : undefined;
           row.push(val !== undefined ? val : '');
         });
       });
@@ -1812,12 +1819,12 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                           <td 
                             key={dateStr} 
                             className={`p-2 font-mono text-[24px] border border-stone-200 text-center ${
-                              val !== null 
+                              val !== null && val > 0
                                 ? (isRed ? 'text-red-600 font-extrabold bg-red-50/20' : isGreen ? 'text-green-600 font-extrabold bg-green-50/20' : 'text-stone-800 font-bold bg-emerald-50/10') 
                                 : 'text-stone-300'
                             }`}
                           >
-                            {val !== null ? val.toFixed(1) : ''}
+                            {val !== null && val > 0 ? Number(val) : ''}
                           </td>
                         );
                       })}
@@ -2048,16 +2055,12 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                                 return (
                                   <React.Fragment key={`val-${machine}-${date}`}>
                                     {shifts.map(shift => {
-                                      const isKttm = machine.startsWith('K') || normalizeShed(activeShedTab) === 'KTTM';
-                                      const hasMappedDev = !!(mappedDev && mappedDev !== 'NONE' && mappedDev !== 'unassigned');
-                                      const emFromData = (!isKttm || hasMappedDev)
-                                        ? getMachineEmValue(effectiveMachineEm, date, machine, shift, dateMapping)
-                                        : undefined;
+                                      // Always check EM data (including uploaded KTTM EM values even when not mapped to an IoT device)
+                                      const emFromData = getMachineEmValue(effectiveMachineEm, date, machine, shift, dateMapping);
                                       const ran = isMachineRunOnShift(date, shift, machine);
-                                      // Show EM value whenever EM data exists for this date & shift (even if 0 or report entry is absent)
-                                      const val = emFromData !== undefined && emFromData !== null ? emFromData : undefined;
+                                      // Hide 0.0 placeholder values; show actual positive uploaded/live EM values
+                                      const val = emFromData !== undefined && emFromData !== null && Number(emFromData) > 0 ? emFromData : undefined;
                                       const hasVal = val !== undefined && val !== null;
-                                      const isZeroEm = hasVal && Number(val) === 0;
 
                                       const now = new Date();
                                       const pad = (n: number) => n.toString().padStart(2, '0');
@@ -2079,9 +2082,7 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                                             handleOpenEmDetail(date, machine, shift, val, mappedDev);
                                           }}
                                           className={`p-2.5 text-center font-mono border-r border-stone-100 transition-all hover:bg-emerald-50 hover:text-emerald-800 cursor-pointer relative group ${
-                                            isZeroEm
-                                              ? 'text-stone-400 bg-stone-50/50 font-medium'
-                                              : hasVal
+                                            hasVal
                                               ? isLive
                                                 ? 'text-green-600 font-extrabold bg-green-50/40'
                                                 : 'text-stone-900 font-bold'
@@ -2091,12 +2092,12 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                                           }`}
                                           title={
                                             hasVal
-                                              ? `${machine} · Shift ${shift} · ${date}: ${typeof val === 'number' ? val.toFixed(2) : val} (${isLive ? 'LIVE' : 'Saved EM'})`
+                                              ? `${machine} · Shift ${shift} · ${date}: ${typeof val === 'number' ? Number(val) : val} (${isLive ? 'LIVE' : 'Saved EM'})`
                                               : `${machine} · Shift ${shift} · ${date} (${ran ? 'Running' : 'Not Run'})`
                                           }
                                         >
                                           <span className={isLive && hasVal ? 'text-green-600 font-extrabold inline-flex items-center justify-center gap-1' : ''}>
-                                            {hasVal ? (typeof val === 'number' ? val.toFixed(2) : val) : '-'}
+                                            {hasVal ? (typeof val === 'number' ? Number(val) : val) : ''}
                                             {isLive && hasVal && (
                                               <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse inline-block" title="Live Telemetry" />
                                             )}
@@ -2526,12 +2527,12 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                               <td 
                                 key={dateStr} 
                                 className={`p-1 font-mono border border-stone-200 text-center ${
-                                  val !== null 
+                                  val !== null && val > 0
                                     ? (isRed ? 'text-red-600 font-extrabold bg-red-50/20' : isGreen ? 'text-green-600 font-extrabold bg-green-50/20' : 'text-stone-800 font-bold bg-emerald-50/10') 
                                     : 'text-stone-300'
                                 }`}
                               >
-                                {val !== null ? val.toFixed(1) : ''}
+                                {val !== null && val > 0 ? Number(val) : ''}
                               </td>
                             );
                           })}
@@ -2547,11 +2548,11 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                           Average EM
                         </td>
                         {calendarDates.map(dateStr => {
-                          const validVals = filteredOperatorGridData.map(d => d.dateValues[dateStr]).filter((v): v is number => v !== null && v !== undefined);
+                          const validVals = filteredOperatorGridData.map(d => d.dateValues[dateStr]).filter((v): v is number => v !== null && v !== undefined && v > 0);
                           const dayAvg = validVals.length > 0 ? (validVals.reduce((a, b) => a + b, 0) / validVals.length) : null;
                           return (
                             <td key={`avg-${dateStr}`} className="p-1 font-mono font-extrabold text-[12px] text-stone-850 border border-stone-200 text-center bg-stone-50">
-                              {dayAvg !== null ? dayAvg.toFixed(1) : '-'}
+                              {dayAvg !== null ? Number(dayAvg.toFixed(2)) : ''}
                             </td>
                           );
                         })}
@@ -2982,7 +2983,7 @@ export const OperatorEmFormat: React.FC<OperatorEmFormatProps> = ({
                     <div className="font-mono text-3xl font-black text-white tracking-tight">
                       {((activeEmDetail.emLeft !== undefined && activeEmDetail.emRight !== undefined && (activeEmDetail.emLeft > 0 || activeEmDetail.emRight > 0))
                         ? ((activeEmDetail.emLeft + activeEmDetail.emRight) / 2)
-                        : (activeEmDetail.emTotal > 0 ? (activeEmDetail.emTotal / 2) : 0)).toFixed(2)}
+                        : (activeEmDetail.emTotal > 0 ? activeEmDetail.emTotal : 0)).toFixed(2)}
                       <span className="text-sm font-normal text-emerald-100 ml-1.5">min</span>
                     </div>
                   </div>

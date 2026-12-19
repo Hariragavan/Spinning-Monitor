@@ -2,7 +2,15 @@ import { MongoClient, Db } from 'mongodb';
 import { transferAndCleanupDatabase } from '@/lib/dbMigration';
 
 const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017/scm-spinning';
-const options = {};
+const options = {
+  serverSelectionTimeoutMS: 10000,
+  connectTimeoutMS: 10000,
+  socketTimeoutMS: 45000,
+  heartbeatFrequencyMS: 30000,
+  maxPoolSize: 10,
+  retryWrites: true,
+  retryReads: true
+};
 
 let client: MongoClient;
 let clientPromise: Promise<MongoClient>;
