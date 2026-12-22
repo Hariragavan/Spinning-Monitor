@@ -572,11 +572,13 @@ export async function getMappedEmployeeNameMap(dbArg?: any): Promise<Map<string,
       const id = String(d.employeeId || '').trim();
       const disp = String(d.employeeName || d.name || '').trim();
       if (id && disp) {
-        nameMap.set(id, {
+        const entry = {
           employeeName: disp,
           tNo: d.tNo ? String(d.tNo).trim() : undefined,
           workerId: d.workerId ? String(d.workerId).trim() : undefined
-        });
+        };
+        nameMap.set(id, entry);
+        nameMap.set(id.toUpperCase(), entry);
       }
     }
   } catch (_) {}
@@ -746,7 +748,7 @@ export async function getIotEmployeeMetrics(filter?: {
         if (json.success && Array.isArray(json.data)) {
           return json.data.map((emp: any, idx: number) => {
             const eId = String(emp.employeeId || `EMP${idx + 1}`).trim();
-            const mappedName = empNameMap.get(eId)?.employeeName;
+            const mappedName = empNameMap.get(eId)?.employeeName || empNameMap.get(eId.toUpperCase())?.employeeName;
             return {
               employeeId: eId,
               employeeName: mappedName || emp.employeeName || null,
@@ -823,7 +825,7 @@ export async function getIotEmployeeMetrics(filter?: {
           const eId = String(emp.employeeId || '').trim();
           const mId = String(emp.machineId || '').trim();
           const sNum = Number(emp.shift || 1);
-          const mappedName = empNameMap.get(eId)?.employeeName;
+          const mappedName = empNameMap.get(eId)?.employeeName || empNameMap.get(eId.toUpperCase())?.employeeName;
           const tapKey = `${eId}__${mId}__${sNum}`;
           const empTaps = dedupeTaps(
             tapsByKey.get(tapKey) || (Array.isArray(emp.taps) ? emp.taps : [])

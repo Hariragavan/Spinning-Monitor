@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { Sider } from '@/types';
 import { cn } from '@/lib/utils';
+import { invalidateIotCache } from '@/lib/iot/iotApi';
 import { SearchableWorkerSelect } from './SearchableWorkerSelect';
 
 export interface IotDeviceStatus {
@@ -276,6 +277,8 @@ export const IotEmployeeMapping: React.FC<IotEmployeeMappingProps> = ({
       }
 
       setModalOpen(false);
+      invalidateIotCache();
+      try { localStorage.removeItem('scm_iot_employees'); } catch {}
       await loadData(true);
       if (onRefreshWorkers) onRefreshWorkers();
     } catch (err: any) {
@@ -298,6 +301,8 @@ export const IotEmployeeMapping: React.FC<IotEmployeeMappingProps> = ({
         throw new Error(data.message || 'Failed to delete employee');
       }
       setDeleteTarget(null);
+      invalidateIotCache();
+      try { localStorage.removeItem('scm_iot_employees'); } catch {}
       await loadData(true);
     } catch (err: any) {
       alert(err.message || 'Failed to delete employee');
@@ -363,6 +368,8 @@ export const IotEmployeeMapping: React.FC<IotEmployeeMappingProps> = ({
       }
 
       setBulkSuccessMsg(`Successfully updated ${data.updatedCount || Object.keys(parsedEntries).length} employee mappings!`);
+      invalidateIotCache();
+      try { localStorage.removeItem('scm_iot_employees'); } catch {}
       setTimeout(() => {
         setBulkModalOpen(false);
         setBulkSuccessMsg(null);

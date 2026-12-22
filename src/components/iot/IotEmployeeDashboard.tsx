@@ -488,18 +488,29 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
         }
       } catch (_) {}
 
-      const empNameMap = new Map(
-        (latestEmps || [])
-          .filter(e => e.employeeId && e.employeeName && e.employeeName !== e.employeeId)
-          .map(e => [String(e.employeeId).trim(), e.employeeName])
-      );
+      const empNameMap = new Map<string, string>();
+      (latestEmps || []).forEach(e => {
+        if (!e.employeeId || !e.employeeName) return;
+        const cleanId = String(e.employeeId).trim();
+        const cleanName = String(e.employeeName).trim();
+        if (cleanName && cleanName.toUpperCase() !== cleanId.toUpperCase()) {
+          empNameMap.set(cleanId, cleanName);
+          empNameMap.set(cleanId.toUpperCase(), cleanName);
+        }
+      });
+
+      const resolveMappedName = (rawId?: string | null) => {
+        if (!rawId) return undefined;
+        const clean = String(rawId).trim();
+        return empNameMap.get(clean) || empNameMap.get(clean.toUpperCase());
+      };
 
       const enrichedMetrics = (metrics || []).map(m => {
-        const mapped = m.employeeId ? empNameMap.get(String(m.employeeId).trim()) : undefined;
+        const mapped = resolveMappedName(m.employeeId);
         return mapped ? { ...m, employeeName: mapped } : m;
       });
       const enrichedProd = (prod || []).map(r => {
-        const mapped = r.employeeId ? empNameMap.get(String(r.employeeId).trim()) : undefined;
+        const mapped = resolveMappedName(r.employeeId);
         return mapped ? { ...r, employeeName: mapped } : r;
       });
 

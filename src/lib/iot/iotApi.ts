@@ -61,6 +61,18 @@ function normalizeGetCacheKey(url: string): string {
   return url.replace(/([?&])_t=\d+(&?)/g, (_, sep, trail) => (trail ? sep : '')).replace(/[?&]$/, '');
 }
 
+export function invalidateIotCache(prefix?: string): void {
+  if (!prefix) {
+    getCacheMap.clear();
+    return;
+  }
+  for (const key of Array.from(getCacheMap.keys())) {
+    if (key.includes(prefix)) {
+      getCacheMap.delete(key);
+    }
+  }
+}
+
 async function fetchWithFallback<T>(url: string, init?: RequestInit, fallback?: T): Promise<T> {
   const method = String(init?.method || 'GET').toUpperCase();
   if (method !== 'GET') {
@@ -76,7 +88,11 @@ async function fetchWithFallback<T>(url: string, init?: RequestInit, fallback?: 
       return existing as Promise<T>;
     }
 
-    const ttlMs = cacheKey.includes('/master/') ? MASTER_GET_CACHE_TTL_MS : GET_CACHE_TTL_MS;
+    const ttlMs = cacheKey.includes('/master/employees')
+      ? 5000
+      : cacheKey.includes('/master/')
+      ? MASTER_GET_CACHE_TTL_MS
+      : GET_CACHE_TTL_MS;
     const reqPromise = (async () => {
       try {
         const controller = new AbortController();
