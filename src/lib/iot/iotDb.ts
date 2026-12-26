@@ -1192,29 +1192,58 @@ export async function syncShiftEndNonMachineIotData(
   try {
     const db = await getIotDb();
 
-    // 1. Sync Employees Master from REMOTE_IOT_API
+    // Load locally mapped employee names FIRST so remote sync NEVER overwrites user-assigned operator names
+    const existingNameMap = await getMappedEmployeeNameMap(db);
+    const isMappedName = (empId: string, candidate?: string | null) => {
+      const clean = String(candidate || '').trim();
+      return !!clean && clean.toUpperCase() !== empId.toUpperCase() && !/^RFID\s+/i.test(clean);
+    };
+
+    // 1. Sync Employees Master from REMOTE_IOT_API (preserving locally mapped operator names!)
     try {
       const empRes = await fetch(`${REMOTE_IOT_API}/master/employees`, { cache: 'no-store' });
       if (empRes.ok) {
         const empJson = await empRes.json();
         if (empJson.success && Array.isArray(empJson.data) && empJson.data.length > 0) {
-          const bulk = empJson.data.map((e: any) => ({
-            updateOne: {
-              filter: { employeeId: String(e.employeeId || e.id) },
-              update: {
-                $set: {
-                  employeeId: String(e.employeeId || e.id),
-                  employeeName: String(e.employeeName || e.name || e.employeeId),
-                  lastSeen: e.lastSeen || null,
-                  assignedDeviceIds: Array.isArray(e.assignedDeviceIds) ? e.assignedDeviceIds : [],
-                  updatedAt: new Date()
+          const bulk = empJson.data
+            .map((e: any) => {
+              const eId = String(e.employeeId || e.id || '').trim();
+              if (!eId) return null;
+              const existing = existingNameMap.get(eId) || existingNameMap.get(eId.toUpperCase());
+              const hasLocalMapping = existing && (isMappedName(eId, existing.employeeName) || existing.tNo || existing.workerId);
+              const remoteName = String(e.employeeName || e.name || '').trim();
+              const setFields: any = {
+                employeeId: eId,
+                lastSeen: e.lastSeen || null,
+                assignedDeviceIds: Array.isArray(e.assignedDeviceIds) ? e.assignedDeviceIds : [],
+                updatedAt: new Date()
+              };
+              // Only update employeeName from remote if this card has NO local mapping AND remote has a real name
+              if (!hasLocalMapping && isMappedName(eId, remoteName)) {
+                setFields.employeeName = remoteName;
+                setFields.name = remoteName;
+              }
+              return {
+                updateOne: {
+                  filter: { employeeId: eId },
+                  update: {
+                    $set: setFields,
+                    $setOnInsert: {
+                      employeeName: hasLocalMapping ? existing!.employeeName : (remoteName || eId),
+                      name: hasLocalMapping ? existing!.employeeName : (remoteName || eId),
+                      active: true,
+                      createdAt: new Date()
+                    }
+                  },
+                  upsert: true
                 }
-              },
-              upsert: true
-            }
-          }));
-          await db.collection(IOT_COLLECTIONS.EMPLOYEES).bulkWrite(bulk, { ordered: false });
-          employeesSynced = bulk.length;
+              };
+            })
+            .filter(Boolean);
+          if (bulk.length > 0) {
+            await db.collection(IOT_COLLECTIONS.EMPLOYEES).bulkWrite(bulk, { ordered: false });
+            employeesSynced = bulk.length;
+          }
         }
       }
     } catch (empErr) {
@@ -1302,9 +1331,13 @@ export async function syncShiftEndNonMachineIotData(
           const tapBulk: any[] = [];
 
           for (const emp of empList) {
-            const eId = String(emp.employeeId || emp.id || '');
+            const eId = String(emp.employeeId || emp.id || '').trim();
             if (!eId) continue;
             const mId = String(emp.machineId || '');
+            const mapped = existingNameMap.get(eId) || existingNameMap.get(eId.toUpperCase());
+            const resolvedEmpName = (mapped && isMappedName(eId, mapped.employeeName))
+              ? mapped.employeeName
+              : String(emp.employeeName || eId);
 
             const roundsCompleted = Number(emp.roundsCompleted ?? emp.rounds ?? 0);
             const expectedRounds = Number(emp.expectedRounds || 8);
@@ -1321,7 +1354,7 @@ export async function syncShiftEndNonMachineIotData(
                 update: {
                   $set: {
                     employeeId: eId,
-                    employeeName: String(emp.employeeName || eId),
+                    employeeName: resolvedEmpName,
                     machineId: mId,
                     shiftDate: sDate,
                     shift: sNum,
@@ -1352,7 +1385,7 @@ export async function syncShiftEndNonMachineIotData(
                   update: {
                     $set: {
                       employeeId: eId,
-                      employeeName: String(emp.employeeName || eId),
+                      employeeName: resolvedEmpName,
                       deviceId: String(tap.deviceId || mId || ''),
                       machineId: tapMachId,
                       cardTap: tap.cardTap ?? 1,

@@ -737,16 +737,26 @@ export const IotEmployeeMapping: React.FC<IotEmployeeMappingProps> = ({
                         </div>
                       </td>
 
-                      {/* Display Name */}
+                      {/* Display Name (only operator name; show '-' when unassigned) */}
                       <td className="py-3.5 px-4 font-bold text-stone-900">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm">{emp.employeeName}</span>
-                          {!emp.isRegistered && (
-                            <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-300">
-                              Unregistered
-                            </span>
-                          )}
-                        </div>
+                        {(() => {
+                          const rawName = String(emp.employeeName || '').trim();
+                          const isUnassigned =
+                            !emp.isRegistered ||
+                            !rawName ||
+                            rawName.toUpperCase() === String(emp.employeeId || '').trim().toUpperCase() ||
+                            /^RFID\s+/i.test(rawName);
+                          const nameOnly = isUnassigned
+                            ? ''
+                            : rawName.replace(/\s*\([^)]*\)\s*/g, '').trim();
+                          return (
+                            <div className="flex items-center gap-2">
+                              <span className={nameOnly ? 'text-sm text-stone-900' : 'text-sm text-stone-400 font-medium'}>
+                                {nameOnly || '-'}
+                              </span>
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       {/* Ticket / Department */}

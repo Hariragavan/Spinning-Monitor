@@ -49,9 +49,36 @@ export async function GET(req: NextRequest) {
       .sort({ updatedAt: -1, employeeName: 1 })
       .toArray();
 
+    // Load workers master so any row whose employeeName was previously overwritten by the raw RFID ID
+    // (while keeping its tNo/workerId) can still recover its real operator name immediately
+    const workerByTNo = new Map<string, string>();
+    const workerById = new Map<string, string>();
+    try {
+      const workerDocs = await db.collection('workers').find({}, { projection: { id: 1, name: 1, tNo: 1 } }).toArray();
+      for (const w of workerDocs) {
+        const wName = String(w.name || '').trim();
+        if (!wName) continue;
+        if (w.tNo) workerByTNo.set(String(w.tNo).trim(), wName);
+        if (w.id) workerById.set(String(w.id).trim(), wName);
+      }
+    } catch (_) {}
+
     const mappedMap = new Map<string, any>();
     for (const e of mappedEmployees) {
-      if (e.employeeId) mappedMap.set(String(e.employeeId).trim(), e);
+      if (e.employeeId) {
+        const cleanCard = String(e.employeeId).trim();
+        const rawMappedName = String(e.employeeName || e.name || '').trim();
+        const isRawId = !rawMappedName || rawMappedName.toUpperCase() === cleanCard.toUpperCase() || /^RFID\s+/i.test(rawMappedName);
+        if (isRawId) {
+          const recovered = (e.workerId && workerById.get(String(e.workerId).trim())) ||
+            (e.tNo && workerByTNo.get(String(e.tNo).trim()));
+          if (recovered) {
+            e.employeeName = e.tNo ? `${recovered}(${String(e.tNo).trim()})` : recovered;
+            e.name = e.employeeName;
+          }
+        }
+        mappedMap.set(cleanCard, e);
+      }
     }
 
     // 2. Fetch recent employee activities / card taps from local DB

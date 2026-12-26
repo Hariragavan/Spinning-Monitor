@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
 import {
   Employee,
   Machine,
@@ -179,13 +180,20 @@ function computeComponentScores(
   _avgEm: number,
   cfg: ShiftTargetsConfig
 ) {
-  const roundsPart = expectedPerOp > 0 ? Math.min(100, (roundsDone / expectedPerOp) * 100) : 100;
-  const gapPart = avgGap > 0 ? Math.min(100, (cfg.targetGapMin / avgGap) * 100) : 100;
-  const total = Math.round(0.5 * roundsPart + 0.5 * gapPart);
+  if (roundsDone <= 0) {
+    return { roundsPart: 0, gapPart: 0, total: 0 };
+  }
+  const roundsPart = expectedPerOp > 0 ? Math.min(100, (roundsDone / expectedPerOp) * 100) : 0;
+  // Require at least 3 rounds before crediting gap speed, so 1-2 taps can never score 100
+  const hasMeasurableGap = roundsDone >= 3 && avgGap > 0;
+  const gapPart = hasMeasurableGap ? Math.min(100, (cfg.targetGapMin / avgGap) * 100) : 0;
+  const total = hasMeasurableGap
+    ? Math.round(0.5 * roundsPart + 0.5 * gapPart)
+    : Math.round(roundsPart);
   return {
     roundsPart: Math.round(roundsPart),
     gapPart: Math.round(gapPart),
-    total
+    total: Math.max(0, Math.min(100, total))
   };
 }
 
@@ -341,6 +349,15 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
   const [reportMachineId, setReportMachineId] = useState('');
   const [reportRows, setReportRows] = useState<ProductionReportRow[]>([]);
   const [reportLoading, setReportLoading] = useState(false);
+
+  // Date-Range Report Export Dialog (all shifts per day)
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'excel' | 'pdf'>('excel');
+  const [exportFromDate, setExportFromDate] = useState(() => todayStr);
+  const [exportToDate, setExportToDate] = useState(() => todayStr);
+  const [exportLoading, setExportLoading] = useState(false);
+  const [exportProgress, setExportProgress] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const fetchSettingsAndOverview = useCallback(async (targetDate: string, targetShift?: string) => {
     try {
@@ -1061,18 +1078,16 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
 
       const isIdleWarning = shiftTimeline.isLiveShift && computedIdleMins > effectiveTargets.idleLimitMin;
 
-      // Original backend Performance Score: 100% minus idle% (gaps > 5 min / shift duration)
-      const perfValues = list
-        .map(m => ({ perf: m.performancePercent, weight: Math.max(1, m.roundsCompleted ?? m.rounds ?? 0) }))
-        .filter(x => typeof x.perf === 'number' && !isNaN(x.perf));
-      let score: number;
-      if (perfValues.length > 0) {
-        const wSum = perfValues.reduce((s, x) => s + x.weight, 0);
-        score = Math.round(perfValues.reduce((s, x) => s + (x.perf || 0) * x.weight, 0) / wSum);
-      } else {
-        const idlePct = (maxReportedIdle / Math.max(1, shiftTimeline.elapsedMinutes)) * 100;
-        score = Math.max(0, Math.min(100, Math.round(100 - idlePct)));
-      }
+      // Performance Score: 50% Rounds Pace + 50% Round Gap Speed
+      // Operators with fewer than 3 rounds only receive their Rounds Pace % (never 100 for 1-2 taps)
+      const expectedPerOp = Math.max(1, Math.round(effectiveTargets.roundsPerHr * shiftTimeline.elapsedHours));
+      const { total: score } = computeComponentScores(
+        totalRounds,
+        expectedPerOp,
+        avgGap,
+        emAvg,
+        effectiveTargets
+      );
 
       const sortedFrames = Array.from(frameSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
@@ -1581,14 +1596,497 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     loadDialogProductionRows(selectedDate, shiftId, machineId, employeeId);
   };
 
+  const openExportModal = (format: 'excel' | 'pdf') => {
+    setExportFormat(format);
+    setExportFromDate(selectedDate);
+    setExportToDate(selectedDate);
+    setExportError(null);
+    setExportProgress('');
+    setExportModalOpen(true);
+  };
+
+  const formatDisplayDateDmy = (iso: string) => {
+    const parts = iso.split('-');
+    return parts.length === 3 ? `${parts[2]}-${parts[1]}-${parts[0]}` : iso;
+  };
+
+  const buildDateRangeList = (fromIso: string, toIso: string): string[] => {
+    const start = new Date(`${fromIso}T00:00:00`);
+    const end = new Date(`${toIso}T00:00:00`);
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || start > end) return [];
+    const list: string[] = [];
+    const cur = new Date(start);
+    let guard = 0;
+    while (cur <= end && guard < 31) {
+      const y = cur.getFullYear();
+      const m = String(cur.getMonth() + 1).padStart(2, '0');
+      const d = String(cur.getDate()).padStart(2, '0');
+      list.push(`${y}-${m}-${d}`);
+      cur.setDate(cur.getDate() + 1);
+      guard++;
+    }
+    return list;
+  };
+
+  const runDateRangeExport = async () => {
+    setExportError(null);
+    if (!exportFromDate || !exportToDate) {
+      setExportError('Please select both From Date and To Date.');
+      return;
+    }
+    if (exportFromDate > exportToDate) {
+      setExportError('From Date cannot be after To Date.');
+      return;
+    }
+    const dates = buildDateRangeList(exportFromDate, exportToDate);
+    if (dates.length === 0) {
+      setExportError('Invalid date range selected.');
+      return;
+    }
+
+    setExportLoading(true);
+    try {
+      // Load latest employee name mappings once for the whole report
+      let latestEmps = employees;
+      try {
+        const fresh = await iotApi.getEmployees();
+        if (fresh && fresh.length > 0) {
+          latestEmps = fresh;
+          setEmployees(fresh);
+        }
+      } catch {}
+
+      const nameMap = new Map<string, string>();
+      (latestEmps || []).forEach(e => {
+        if (!e.employeeId || !e.employeeName) return;
+        const cid = String(e.employeeId).trim();
+        const cname = String(e.employeeName).trim();
+        if (cname && cname.toUpperCase() !== cid.toUpperCase()) {
+          nameMap.set(cid, cname);
+          nameMap.set(cid.toUpperCase(), cname);
+        }
+      });
+
+      const resolveName = (rawId: string, fallback?: string | null) => {
+        const cid = String(rawId || '').trim();
+        return nameMap.get(cid) || nameMap.get(cid.toUpperCase()) || (fallback ? String(fallback).trim() : '') || cid;
+      };
+
+      type ExportRow = {
+        date: string;
+        displayDate: string;
+        shiftNum: number;
+        shiftLabel: string;
+        employeeId: string;
+        operator: string;
+        frames: string;
+        devices: string;
+        totalRounds: number;
+        lhRounds: number;
+        rhRounds: number;
+        avgGap: number;
+        activeHours: number;
+        idleMinutes: number;
+        idleLabel: string;
+        score: number;
+        lastTap: string;
+        status: string;
+      };
+
+      const allRows: ExportRow[] = [];
+      const expectedFullShift = Math.max(1, Math.round(effectiveTargets.roundsPerHr * 8));
+
+      for (let di = 0; di < dates.length; di++) {
+        const dIso = dates[di];
+        const dDisplay = formatDisplayDateDmy(dIso);
+        setExportProgress(`Loading ${dDisplay} (all 3 shifts) — ${di + 1} of ${dates.length}...`);
+
+        const shiftResults = await Promise.all(
+          [1, 2, 3].map(async sNum => {
+            const data = await iotApi
+              .getEmployeePerformance({ date: dIso, shiftName: `Shift ${sNum}` })
+              .catch(() => []);
+            return { sNum, data: Array.isArray(data) ? data : [] };
+          })
+        );
+
+        for (const { sNum, data } of shiftResults) {
+          if (!data.length) continue;
+
+          // Group by operator within this Date + Shift (LH and RH combined)
+          const grouped = new Map<string, EmployeeMetric[]>();
+          for (const m of data) {
+            const eId = String(m.employeeId || '').trim();
+            if (!eId) continue;
+            if (employeeId && eId !== employeeId) continue;
+            const info = resolveMachineInfo(m.machineId);
+            if (machineId) {
+              const targetUp = machineId.toUpperCase();
+              const hit =
+                (info.frameNo && info.frameNo.toUpperCase() === targetUp) ||
+                String(m.machineId || '').toUpperCase() === targetUp;
+              if (!hit) continue;
+            }
+            const list = grouped.get(eId) || [];
+            list.push(m);
+            grouped.set(eId, list);
+          }
+
+          const shiftRows: ExportRow[] = [];
+          grouped.forEach((mList, eId) => {
+            const dispName = resolveName(eId, mList.find(x => x.employeeName)?.employeeName);
+            const frameSet = new Set<string>();
+            const deviceSet = new Set<string>();
+            let lhRounds = 0;
+            let rhRounds = 0;
+            let totalRounds = 0;
+            let weightedGapSum = 0;
+            let weightedGapDen = 0;
+            let lastTapMs = 0;
+            const activeHourSet = new Set<number>();
+            const allTapMsList: number[] = [];
+            let maxReportedIdle = 0;
+
+            mList.forEach(m => {
+              const info = resolveMachineInfo(m.machineId);
+              if (info.frameNo) frameSet.add(info.frameNo);
+              else if (m.machineId) frameSet.add(String(m.machineId).toUpperCase());
+
+              const badge = resolveTapStationNode('', m.machineId, false);
+              if (badge) deviceSet.add(badge);
+
+              const rCnt = Number(m.roundsCompleted ?? m.rounds ?? 0);
+              const side = detectSideFromRaw(m.machineId);
+              if (side === 'LH') lhRounds += rCnt;
+              else if (side === 'RH') rhRounds += rCnt;
+              totalRounds += rCnt;
+
+              const g = Number(m.avgGapMinutes || 0);
+              if (g > 0 && rCnt > 0) {
+                weightedGapSum += g * rCnt;
+                weightedGapDen += rCnt;
+              }
+
+              const repIdle = Number(m.idleMinutes || 0);
+              if (!isNaN(repIdle) && repIdle > maxReportedIdle) {
+                maxReportedIdle = repIdle;
+              }
+
+              const taps = Array.isArray(m.taps) ? m.taps : [];
+              taps.forEach(t => {
+                const ms = Date.parse(t.time);
+                if (!isNaN(ms)) {
+                  if (ms > lastTapMs) lastTapMs = ms;
+                  activeHourSet.add(getIstHourStartMs(ms));
+                  allTapMsList.push(ms);
+                }
+              });
+            });
+
+            // Active hours = distinct IST clock hours in which the operator tapped at least once
+            const activeHours = activeHourSet.size;
+            // Idle minutes = sum of excess gaps (> 5 min) between consecutive taps, falling back to reported idleMinutes
+            let computedGapIdle = 0;
+            if (allTapMsList.length >= 2) {
+              const sortedTaps = [...allTapMsList].sort((a, b) => a - b);
+              for (let i = 1; i < sortedTaps.length; i++) {
+                const gapMin = (sortedTaps[i] - sortedTaps[i - 1]) / 60000;
+                if (gapMin > 5) computedGapIdle += gapMin - 5;
+              }
+            }
+            const idleMinutes = Math.round(maxReportedIdle > 0 ? maxReportedIdle : computedGapIdle);
+            const idleLabel =
+              idleMinutes >= 60
+                ? `${Math.floor(idleMinutes / 60)}h ${idleMinutes % 60}m`
+                : `${idleMinutes} min`;
+
+            const avgGap = weightedGapDen > 0 ? Number((weightedGapSum / weightedGapDen).toFixed(1)) : 0;
+            const { total: score } = computeComponentScores(
+              totalRounds,
+              expectedFullShift,
+              avgGap,
+              0,
+              effectiveTargets
+            );
+
+            shiftRows.push({
+              date: dIso,
+              displayDate: dDisplay,
+              shiftNum: sNum,
+              shiftLabel: `Shift ${sNum}`,
+              employeeId: eId,
+              operator: dispName,
+              frames: Array.from(frameSet).sort().join(', ') || '-',
+              devices: Array.from(deviceSet).sort().join(', ') || '-',
+              totalRounds,
+              lhRounds,
+              rhRounds,
+              avgGap,
+              activeHours,
+              idleMinutes,
+              idleLabel,
+              score,
+              lastTap: lastTapMs > 0 ? formatIstTime(new Date(lastTapMs), false) : '-',
+              status: totalRounds > 0 ? 'Active' : 'No Taps'
+            });
+          });
+
+          shiftRows.sort((a, b) => b.totalRounds - a.totalRounds || a.operator.localeCompare(b.operator));
+          allRows.push(...shiftRows);
+        }
+      }
+
+      if (allRows.length === 0) {
+        setExportError(`No records found from ${formatDisplayDateDmy(exportFromDate)} to ${formatDisplayDateDmy(exportToDate)} for any shift.`);
+        return;
+      }
+
+      setExportProgress(`Aligning ${allRows.length} rows and downloading ${exportFormat.toUpperCase()}...`);
+      const rangeSlug =
+        exportFromDate === exportToDate
+          ? exportFromDate
+          : `${exportFromDate}_to_${exportToDate}`;
+      const opSlug = employeeId
+        ? `_${resolveName(employeeId).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '')}`
+        : '';
+      const fileBase = `Employee_Report_${rangeSlug}_AllShifts${opSlug}`;
+
+      if (exportFormat === 'excel') {
+        const wb = XLSX.utils.book_new();
+        const aoa: any[][] = [
+          [`EMPLOYEE DASHBOARD REPORT — ALL SHIFTS`],
+          [`Date Range: ${formatDisplayDateDmy(exportFromDate)} to ${formatDisplayDateDmy(exportToDate)}`, '', '', `Total Records: ${allRows.length}`],
+          []
+        ];
+        const merges: XLSX.Range[] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 14 } }];
+
+        let lastDate = '';
+        const summaryMap = new Map<string, { displayDate: string; shiftLabel: string; ops: number; rounds: number; lh: number; rh: number; scoreSum: number }>();
+
+        allRows.forEach(r => {
+          if (r.date !== lastDate) {
+            if (lastDate !== '') aoa.push([]);
+            const dateRowIdx = aoa.length;
+            aoa.push([`DATE: ${r.displayDate}`]);
+            merges.push({ s: { r: dateRowIdx, c: 0 }, e: { r: dateRowIdx, c: 14 } });
+            aoa.push([
+              'Date',
+              'Shift',
+              'Operator',
+              'RFID / ID',
+              'Frames',
+              'Devices',
+              'Total Rounds (Taps)',
+              'LH Rounds',
+              'RH Rounds',
+              'Avg Gap (min)',
+              'Active Hours',
+              'Idle Time',
+              'Score',
+              'Last Tap',
+              'Status'
+            ]);
+            lastDate = r.date;
+          }
+          aoa.push([
+            r.displayDate,
+            r.shiftLabel,
+            r.operator,
+            r.employeeId,
+            r.frames,
+            r.devices,
+            r.totalRounds,
+            r.lhRounds,
+            r.rhRounds,
+            r.avgGap,
+            `${r.activeHours} hrs`,
+            r.idleLabel,
+            r.score,
+            r.lastTap,
+            r.status
+          ]);
+
+          const sKey = `${r.date}__${r.shiftNum}`;
+          const prev = summaryMap.get(sKey) || { displayDate: r.displayDate, shiftLabel: r.shiftLabel, ops: 0, rounds: 0, lh: 0, rh: 0, scoreSum: 0 };
+          prev.ops += 1;
+          prev.rounds += r.totalRounds;
+          prev.lh += r.lhRounds;
+          prev.rh += r.rhRounds;
+          prev.scoreSum += r.score;
+          summaryMap.set(sKey, prev);
+        });
+
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        ws['!merges'] = merges;
+        ws['!cols'] = [
+          { wch: 13 }, { wch: 10 }, { wch: 24 }, { wch: 14 },
+          { wch: 16 }, { wch: 18 }, { wch: 18 }, { wch: 11 },
+          { wch: 11 }, { wch: 14 }, { wch: 13 }, { wch: 12 },
+          { wch: 9 }, { wch: 11 }, { wch: 10 }
+        ];
+        XLSX.utils.book_append_sheet(wb, ws, 'All Shifts Report');
+
+        const summaryRows = Array.from(summaryMap.values()).map(s => ({
+          Date: s.displayDate,
+          Shift: s.shiftLabel,
+          Operators: s.ops,
+          'Total Rounds (Taps)': s.rounds,
+          'LH Rounds': s.lh,
+          'RH Rounds': s.rh,
+          'Avg Score': s.ops > 0 ? Math.round(s.scoreSum / s.ops) : 0
+        }));
+        const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+        wsSummary['!cols'] = [
+          { wch: 13 }, { wch: 10 }, { wch: 11 }, { wch: 19 }, { wch: 11 }, { wch: 11 }, { wch: 11 }
+        ];
+        XLSX.utils.book_append_sheet(wb, wsSummary, 'Summary');
+
+        XLSX.writeFile(wb, `${fileBase}.xlsx`);
+      } else {
+        const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+        const pageW = doc.internal.pageSize.getWidth();
+        const pageH = doc.internal.pageSize.getHeight();
+        const margin = 10;
+        let y = 14;
+
+        // Top Report Banner
+        doc.setFillColor(15, 23, 42);
+        doc.rect(margin, y - 6, pageW - margin * 2, 16, 'F');
+        doc.setTextColor(255, 255, 255);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(13);
+        doc.text('Employee Dashboard Report — All Shifts', margin + 4, y + 1);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8.5);
+        doc.text(
+          `Date Range: ${formatDisplayDateDmy(exportFromDate)} to ${formatDisplayDateDmy(exportToDate)}   |   Shifts: Shift 1, Shift 2, Shift 3   |   Rows: ${allRows.length}`,
+          margin + 4,
+          y + 6.5
+        );
+        y += 15;
+
+        const cols = [
+          { label: 'Shift', w: 15 },
+          { label: 'Operator', w: 44 },
+          { label: 'RFID / ID', w: 25 },
+          { label: 'Frames', w: 25 },
+          { label: 'Devices', w: 26 },
+          { label: 'Taps', w: 15 },
+          { label: 'LH / RH', w: 19 },
+          { label: 'Avg Gap', w: 17 },
+          { label: 'Active Hrs', w: 18 },
+          { label: 'Idle Time', w: 19 },
+          { label: 'Score', w: 14 },
+          { label: 'Last Tap', w: 20 },
+          { label: 'Status', w: 20 }
+        ];
+
+        const drawTableHeader = () => {
+          doc.setFillColor(241, 245, 249);
+          doc.setDrawColor(203, 213, 225);
+          doc.rect(margin, y, pageW - margin * 2, 6.8, 'FD');
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7.2);
+          doc.setTextColor(51, 65, 85);
+          let x = margin + 2;
+          cols.forEach(c => {
+            doc.text(c.label, x, y + 4.6);
+            x += c.w;
+          });
+          y += 6.8;
+        };
+
+        const drawDateBanner = (dDisplay: string) => {
+          if (y > pageH - 28) {
+            doc.addPage();
+            y = 14;
+          }
+          doc.setFillColor(220, 252, 231);
+          doc.setDrawColor(134, 239, 172);
+          doc.rect(margin, y, pageW - margin * 2, 7, 'FD');
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(9);
+          doc.setTextColor(6, 95, 70);
+          doc.text(`DATE: ${dDisplay}  (All Shifts)`, margin + 3, y + 4.8);
+          y += 7;
+          drawTableHeader();
+        };
+
+        let currentDate = '';
+        allRows.forEach((r, idx) => {
+          if (r.date !== currentDate) {
+            if (currentDate !== '') y += 4;
+            currentDate = r.date;
+            drawDateBanner(r.displayDate);
+          }
+          if (y > pageH - 14) {
+            doc.addPage();
+            y = 14;
+            drawDateBanner(`${r.displayDate} (cont.)`);
+          }
+          if (idx % 2 === 1) {
+            doc.setFillColor(248, 250, 252);
+            doc.rect(margin, y, pageW - margin * 2, 6.2, 'F');
+          }
+          doc.setDrawColor(226, 232, 240);
+          doc.line(margin, y + 6.2, pageW - margin, y + 6.2);
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7.2);
+          doc.setTextColor(15, 23, 42);
+          const vals = [
+            r.shiftLabel,
+            r.operator.slice(0, 22),
+            r.employeeId.slice(0, 12),
+            r.frames.slice(0, 13),
+            r.devices.slice(0, 13),
+            String(r.totalRounds),
+            `${r.lhRounds}L/${r.rhRounds}R`,
+            `${r.avgGap.toFixed(1)}m`,
+            `${r.activeHours} hrs`,
+            r.idleLabel,
+            String(r.score),
+            r.lastTap,
+            r.status
+          ];
+          let x = margin + 2;
+          cols.forEach((c, ci) => {
+            doc.text(vals[ci], x, y + 4.3);
+            x += c.w;
+          });
+          y += 6.2;
+        });
+
+        doc.save(`${fileBase}.pdf`);
+      }
+
+      setExportModalOpen(false);
+    } catch (err: any) {
+      setExportError(err?.message || 'Failed to generate report. Please try again.');
+    } finally {
+      setExportLoading(false);
+      setExportProgress('');
+    }
+  };
+
+  const getExportFileSlug = () => {
+    const selectedEmp = employeeId ? filteredOperators.find(o => o.employeeId === employeeId) : null;
+    const empSlug = selectedEmp
+      ? `_${selectedEmp.displayName.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '')}`
+      : '';
+    return `Employee_Dashboard_${selectedDate}_Shift${shiftTimeline.activeShiftNum}${empSlug}`;
+  };
+
   const handleExportExcel = () => {
     const wb = XLSX.utils.book_new();
+    const shiftLabel = `Shift ${shiftTimeline.activeShiftNum}`;
     const opSheetRows = filteredOperators.map(op => ({
+      Date: selectedDate,
+      Shift: shiftLabel,
       Operator: op.displayName,
       'Employee ID': op.employeeId,
       Frames: op.frames.join(', '),
       Devices: op.deviceBadges.join(', '),
-      'Total Rounds': op.totalRounds,
+      'Total Rounds (Taps)': op.totalRounds,
       'LH Rounds': op.lhRounds,
       'RH Rounds': op.rhRounds,
       'Avg Gap (min)': op.avgGap,
@@ -1605,9 +2103,11 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     XLSX.utils.book_append_sheet(wb, ws1, 'Operators');
 
     const hrSheetRows = hourlyMatrix.map(h => ({
+      Date: selectedDate,
+      Shift: shiftLabel,
       Hour: h.code,
       Window: h.range,
-      Rounds: h.rounds ?? '',
+      'Rounds (Taps)': h.rounds ?? '',
       'LH EM (min)': h.emL ?? '',
       'RH EM (min)': h.emR ?? '',
       'LH Breaks': h.brkL ?? '',
@@ -1617,7 +2117,197 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
     const ws2 = XLSX.utils.json_to_sheet(hrSheetRows);
     XLSX.utils.book_append_sheet(wb, ws2, 'Hour By Hour');
 
-    XLSX.writeFile(wb, `Employee_Dashboard_${selectedDate}_Shift${shiftTimeline.activeShiftNum}.xlsx`);
+    XLSX.writeFile(wb, `${getExportFileSlug()}.xlsx`);
+  };
+
+  const handleExportPdf = () => {
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const margin = 10;
+    let y = 14;
+
+    // Header
+    doc.setFillColor(15, 23, 42);
+    doc.rect(margin, y - 6, pageW - margin * 2, 16, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.text('Employee Dashboard Report', margin + 4, y + 1);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    const filterSummary = [
+      `Date: ${selectedDate}`,
+      `Shift: ${shiftTimeline.headingLabel}`,
+      employeeId ? `Operator: ${filteredOperators[0]?.displayName || employeeId}` : 'Operators: All',
+      machineId ? `Machine: ${machineId}` : 'Machines: All'
+    ].join('   |   ');
+    doc.text(filterSummary, margin + 4, y + 6.5);
+    y += 16;
+
+    // KPI Strip
+    const kpis = [
+      { label: 'Total Rounds', value: `${shiftSummary.totalRounds} / ${shiftSummary.expectedTotal}` },
+      { label: 'Avg Round Gap', value: `${shiftSummary.avgGap.toFixed(1)} min` },
+      { label: 'Perf. Score', value: `${shiftSummary.scoreParts.total}` },
+      { label: 'Production', value: `${shiftSummary.prodKg.toLocaleString()} kg` }
+    ];
+    const kpiW = (pageW - margin * 2 - 9) / 4;
+    kpis.forEach((k, i) => {
+      const x = margin + i * (kpiW + 3);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(x, y, kpiW, 13, 2, 2, 'FD');
+      doc.setTextColor(100, 116, 139);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.text(k.label.toUpperCase(), x + 3, y + 4.5);
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(11);
+      doc.text(k.value, x + 3, y + 10);
+    });
+    y += 19;
+
+    // Operators Table
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text(`Operators On Duty (${filteredOperators.length})`, margin, y);
+    y += 4;
+
+    const cols = [
+      { label: 'Operator', w: 52 },
+      { label: 'Frames', w: 38 },
+      { label: 'Rounds', w: 22 },
+      { label: 'Avg Gap', w: 22 },
+      { label: 'EM (L / R)', w: 28 },
+      { label: 'Breaks (L/R)', w: 26 },
+      { label: 'Prod (kg)', w: 24 },
+      { label: 'Score', w: 18 },
+      { label: 'Last Tap', w: 23 },
+      { label: 'Status', w: 24 }
+    ];
+
+    const drawHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(margin, y, pageW - margin * 2, 7, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(51, 65, 85);
+      let x = margin + 2;
+      cols.forEach(c => {
+        doc.text(c.label, x, y + 4.8);
+        x += c.w;
+      });
+      y += 7;
+    };
+
+    drawHeader();
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+
+    filteredOperators.forEach((op, idx) => {
+      if (y > pageH - 16) {
+        doc.addPage();
+        y = 14;
+        drawHeader();
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+      }
+      if (idx % 2 === 1) {
+        doc.setFillColor(248, 250, 252);
+        doc.rect(margin, y, pageW - margin * 2, 6.5, 'F');
+      }
+      doc.setDrawColor(226, 232, 240);
+      doc.line(margin, y + 6.5, pageW - margin, y + 6.5);
+      doc.setTextColor(15, 23, 42);
+      const vals = [
+        `${op.displayName}`.slice(0, 28),
+        op.frames.join(', ').slice(0, 20) || '-',
+        `${op.totalRounds} (${op.lhRounds}L/${op.rhRounds}R)`,
+        `${op.avgGap.toFixed(1)}m`,
+        `${op.emL.toFixed(1)} / ${op.emR.toFixed(1)}`,
+        `${op.brkL} / ${op.brkR}`,
+        `${op.productionKg.toFixed(1)}`,
+        `${op.score}`,
+        op.lastTapStr || '-',
+        op.isIdleWarning ? 'Idle Warn' : 'Active'
+      ];
+      let x = margin + 2;
+      cols.forEach((c, ci) => {
+        doc.text(vals[ci], x, y + 4.4);
+        x += c.w;
+      });
+      y += 6.5;
+    });
+
+    // Hour-by-Hour Summary
+    if (hourlyMatrix.length > 0) {
+      if (y > pageH - 42) {
+        doc.addPage();
+        y = 14;
+      } else {
+        y += 8;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(15, 23, 42);
+      doc.text('Hour-by-Hour Summary', margin, y);
+      y += 4;
+
+      const hCols = [
+        { label: 'Hour', w: 28 },
+        { label: 'Window', w: 42 },
+        { label: 'Rounds', w: 28 },
+        { label: 'LH EM', w: 28 },
+        { label: 'RH EM', w: 28 },
+        { label: 'LH Breaks', w: 30 },
+        { label: 'RH Breaks', w: 30 },
+        { label: 'Production (kg)', w: 63 }
+      ];
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(margin, y, pageW - margin * 2, 7, 'FD');
+      doc.setFontSize(7.5);
+      doc.setTextColor(51, 65, 85);
+      let hx = margin + 2;
+      hCols.forEach(c => {
+        doc.text(c.label, hx, y + 4.8);
+        hx += c.w;
+      });
+      y += 7;
+      doc.setFont('helvetica', 'normal');
+      hourlyMatrix.forEach((h, idx) => {
+        if (y > pageH - 12) {
+          doc.addPage();
+          y = 14;
+        }
+        if (idx % 2 === 1) {
+          doc.setFillColor(248, 250, 252);
+          doc.rect(margin, y, pageW - margin * 2, 6, 'F');
+        }
+        doc.setTextColor(15, 23, 42);
+        const hVals = [
+          h.code,
+          h.range,
+          h.rounds !== null && h.rounds !== undefined ? String(h.rounds) : '-',
+          h.emL !== null && h.emL !== undefined ? `${h.emL}` : '-',
+          h.emR !== null && h.emR !== undefined ? `${h.emR}` : '-',
+          h.brkL !== null && h.brkL !== undefined ? String(h.brkL) : '-',
+          h.brkR !== null && h.brkR !== undefined ? String(h.brkR) : '-',
+          h.prod !== null && h.prod !== undefined ? `${h.prod}` : '-'
+        ];
+        let x = margin + 2;
+        hCols.forEach((c, ci) => {
+          doc.text(hVals[ci], x, y + 4.1);
+          x += c.w;
+        });
+        y += 6;
+      });
+    }
+
+    doc.save(`${getExportFileSlug()}.pdf`);
   };
 
   const elH = Math.floor(shiftTimeline.elapsedMinutes / 60);
@@ -1689,14 +2379,14 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
             </button>
             <button
               type="button"
-              onClick={handleExportExcel}
+              onClick={() => openExportModal('excel')}
               className="px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer"
             >
               Export Excel
             </button>
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => openExportModal('pdf')}
               className="px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 cursor-pointer shadow-xs"
             >
               Export PDF
@@ -2261,11 +2951,12 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               HOW THE SCORE IS MADE
             </div>
             <p className="text-sm font-extrabold text-slate-900">
-              Score = 100% − Idle %
+              Score = 50% Rounds Pace + 50% Round Gap
             </p>
             <ul className="text-xs text-slate-600 space-y-1.5 font-medium leading-relaxed">
-              <li>Every tap gap &gt; 5 min adds excess minutes (gap − 5) to Idle Minutes</li>
-              <li>Idle % = (Idle Minutes ÷ Shift Duration) × 100</li>
+              <li>Rounds Pace = min(100, rounds done ÷ expected rounds) × 100</li>
+              <li>Round Gap = min(100, target {effectiveTargets.targetGapMin} min ÷ avg gap) × 100</li>
+              <li>With fewer than 3 rounds, score is Rounds Pace % only (never 100).</li>
               <li>Clamped 0–100. Goal score is {effectiveTargets.goalScore}.</li>
             </ul>
           </div>
@@ -2968,6 +3659,157 @@ export const IotEmployeeDashboard: React.FC<IotEmployeeDashboardProps> = ({ sele
               </button>
             </div>
           </section>
+        </div>
+      )}
+
+      {/* DATE-RANGE EXPORT MODAL (ALL SHIFTS PER DAY) */}
+      {exportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          onClick={() => !exportLoading && setExportModalOpen(false)}
+        >
+          <div
+            className="bg-white rounded-3xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="p-5 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <div className="text-[10px] font-black uppercase tracking-wider text-blue-700">
+                  All Shifts Report Download
+                </div>
+                <h3 className="text-lg font-black text-slate-900">
+                  Export {exportFormat === 'excel' ? 'Excel (.xlsx)' : 'PDF (.pdf)'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={exportLoading}
+                onClick={() => setExportModalOpen(false)}
+                className="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold cursor-pointer disabled:opacity-40"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 font-medium leading-relaxed">
+                Select a date range. The report will load <strong>all shifts (Shift 1, Shift 2, Shift 3)</strong> for each day, group them under each date heading, align all columns, and start downloading.
+              </p>
+
+              {/* Quick Range Presets */}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={exportLoading}
+                  onClick={() => {
+                    setExportFromDate(selectedDate);
+                    setExportToDate(selectedDate);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                >
+                  Selected Day
+                </button>
+                <button
+                  type="button"
+                  disabled={exportLoading}
+                  onClick={() => {
+                    const end = new Date(`${selectedDate}T00:00:00`);
+                    const start = new Date(end);
+                    start.setDate(start.getDate() - 6);
+                    setExportFromDate(
+                      `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-${String(start.getDate()).padStart(2, '0')}`
+                    );
+                    setExportToDate(selectedDate);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                >
+                  Last 7 Days
+                </button>
+                <button
+                  type="button"
+                  disabled={exportLoading}
+                  onClick={() => {
+                    const parts = selectedDate.split('-');
+                    if (parts.length === 3) {
+                      setExportFromDate(`${parts[0]}-${parts[1]}-01`);
+                      setExportToDate(selectedDate);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                >
+                  Month to Date
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                    From Date
+                  </label>
+                  <input
+                    type="date"
+                    value={exportFromDate}
+                    disabled={exportLoading}
+                    onChange={e => setExportFromDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                    To Date
+                  </label>
+                  <input
+                    type="date"
+                    value={exportToDate}
+                    disabled={exportLoading}
+                    onChange={e => setExportToDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-800 outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              {(employeeId || machineId) && (
+                <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] font-semibold text-blue-800">
+                  Active filter applied:{' '}
+                  {employeeId ? `Operator: ${filteredOperators[0]?.displayName || employeeId}` : ''}
+                  {employeeId && machineId ? ' · ' : ''}
+                  {machineId ? `Machine: ${machineId}` : ''}
+                </div>
+              )}
+
+              {exportProgress && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2">
+                  <span className="w-3 h-3 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin inline-block" />
+                  <span>{exportProgress}</span>
+                </div>
+              )}
+
+              {exportError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                  {exportError}
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={exportLoading}
+                onClick={() => setExportModalOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={exportLoading}
+                onClick={runDateRangeExport}
+                className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white text-xs font-black uppercase tracking-wider cursor-pointer shadow-xs"
+              >
+                {exportLoading ? 'Loading & Aligning...' : `Download ${exportFormat.toUpperCase()}`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
